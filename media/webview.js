@@ -96,6 +96,13 @@ function setCtx(c) {
   $('ctxlabel').textContent = fmt(c.used) + ' / ' + fmt(c.window) + ' (' + pct.toFixed(0) + '%)';
   $('ctxwrap').title = (c.model || '') + ' - ' + c.used.toLocaleString() + ' tokens';
 }
+// Prompt cache countdown: the host sends the time left (null = unknown), the page counts down on its own clock.
+let cacheEnd = null;
+function showCache() {
+  const left = cacheEnd === null ? null : cacheEnd - Date.now();
+  $('cache').textContent = 'cache ' + (left === null ? 'unknown' : left > 0 ? 'warm ' + Math.ceil(left / 60000) + 'm' : 'cold');
+}
+setInterval(showCache, 5000);
 // Usage text with the "NN%" parts highlighted (odd split() items are the captured percentages).
 function setRate({ text, title }) {
   const el = $('rate');
@@ -134,6 +141,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'askGone': $('ask_' + m.id)?.remove(); break;
     case 'prefill': input.value = m.text; autoResize(); syncSend(); input.focus(); break;
     case 'ctx': setCtx(m); break;
+    case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; showCache(); break;
     case 'agent': agentMsg = { text: m.text, since: Date.now() - m.age }; showAgent(); break;
     case 'note': setNote(m.text); break;
     case 'rate': setRate(m); break;

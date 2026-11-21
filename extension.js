@@ -565,6 +565,7 @@ class ChatSession {
         this.postAgent();
         this.syncPending();
         this.postContext();
+        this.postCache();
         showUsage();
         postModels(this);
         break;
@@ -926,7 +927,11 @@ class ChatSession {
       case 'system':
         if (ev.subtype === 'init') { this.chat.sessionId = ev.session_id; this.agent('Waiting for Claude...'); }
         else if (ev.subtype === 'status') this.agent(ev.status === 'compacting' ? 'Compacting conversation...' : !ev.status || ev.status === 'requesting' ? 'Waiting for Claude...' : `${ev.status}...`);
-        else if (ev.subtype === 'compact_boundary') this.push({ role: 'info', md: '> Context compacted' });
+        else if (ev.subtype === 'compact_boundary') {
+          this.push({ role: 'info', md: '> Context compacted' });
+          this.chat.cache = { ...this.chat.cache, until: 0 }; // the old prefix is gone: cold until the next response
+          this.postCache();
+        }
         else if (ev.subtype === 'api_retry') {
           const why = ev.error_status ? `${ev.error_status} ${ev.error || ''}` : (ev.error || 'no response');
           this.agent(`API error (${String(why).trim()}) - retry ${ev.attempt}/${ev.max_retries} in ${Math.round((ev.retry_delay_ms || 0) / 1000)}s - Stop to give up`);
@@ -1003,7 +1008,25 @@ class ChatSession {
       }
     }
     if ((msg.content || []).some(b => b.type === 'tool_use')) this.showRunning();
+    this.noteCache(msg.usage);
     this.requestContext();
+  }
+
+  // Prompt cache: each request that reads or writes it renews the TTL, so it expires one TTL after the latest main-thread response.
+  // The CLI reports no expiry time; the TTL is the 5m/1h bucket of the latest cache write (reads alone keep the previous TTL).
+  noteCache(u) {
+    if (!u || !(u.cache_read_input_tokens || u.cache_creation_input_tokens)) return;
+    const w = u.cache_creation || {};
+    const ttl = w.ephemeral_1h_input_tokens ? 3600e3 : w.ephemeral_5m_input_tokens ? 300e3 : this.chat.cache?.ttl;
+    if (!ttl) return;
+    this.chat.cache = { ttl, until: Date.now() + ttl };
+    this.postCache();
+  }
+
+  // msLeft is a duration (the webview clock can differ); null = unknown.
+  postCache() {
+    const c = this.chat.cache;
+    this.post({ type: 'cache', msLeft: c ? c.until - Date.now() : null });
   }
 
   // Status for the tools still waiting for a result; none left = Claude is on the next request.
