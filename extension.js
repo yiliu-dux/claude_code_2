@@ -201,6 +201,8 @@ const deepseekDefaultModel = () => deepseekModels()[0]?.value || '';
 // Bumped whenever the endpoint/token/window change: a process started before that holds the old values, so it
 // needs a restart. A counter, not the values, so the token is never written into a chat file.
 let dsEnvRev = 0;
+// Same idea for the cache TTL / auto-compact threshold settings (env vars read once at process start).
+let cacheEnvRev = 0;
 
 // The model a chat falls back to under the current provider (DeepSeek: first of its list, else the configured default).
 // Deliberately not normalized against the model list: that list still belongs to the other provider right after a switch.
@@ -231,7 +233,18 @@ function spawnClaude(chat, args) {
     env.ANTHROPIC_MODEL = s.model || deepseekDefaultModel(); // never fall back to a claude model name: DeepSeek bills it as v4-pro
     env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(c.get('deepseek.autoCompactWindow') || '');
     forward.push('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW');
+  } else {
+    // Prompt cache TTL (5m|1h; "auto" = leave to the CLI) - not sent to DeepSeek, which has no prompt cache fields.
+    const ttl = c.get('cacheTtl');
+    if (ttl === '5m' || ttl === '1h') env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
+    else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+    forward.push('CLAUDE_CODE_PROMPT_CACHE_TTL');
   }
+  // Auto-compact at this % of the context window (only lowers the CLI's own threshold). DeepSeek mode sets its window above.
+  const pct = Number(c.get('autoCompactPercent'));
+  if (pct >= 1 && pct <= 100) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(Math.round(pct));
+  else delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+  forward.push('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE');
 
   let cmd = c.get('claudePath') || 'claude', cwd = chat.cwd;
   if (c.get('useWsl')) {
@@ -521,6 +534,7 @@ class ChatSession {
     panel.iconPath = vscode.Uri.file(path.join(__dirname, 'icon.png'));
     this.proc = null;
     chat.applied ??= { ...chat.settings, deepseek: deepseekOn() }; // what the claude process was last started with (settings may be ahead of it)
+    this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started
     this.appliedDsRev = null; // DeepSeek connection settings in force when the process started (see syncPending)
     this.busy = false;
     this.streamIdx = null;
@@ -628,6 +642,7 @@ class ChatSession {
     // toggling the global Claude/DeepSeek switch also needs a restart (different endpoint and model list)
     if (!!a.deepseek !== deepseekOn()) changes.push(`Provider: ${a.deepseek ? 'DeepSeek' : 'Claude'} -> ${deepseekOn() ? 'DeepSeek' : 'Claude'}`);
     if (deepseekOn() && this.appliedDsRev !== null && this.appliedDsRev !== dsEnvRev) changes.push('DeepSeek settings changed');
+    if (this.appliedCacheRev !== null && this.appliedCacheRev !== cacheEnvRev) changes.push('Cache TTL / auto-compact settings changed');
     this.post({ type: 'pending', restart: !!this.proc && changes.length > 0, changes });
     return changes.length > 0;
   }
@@ -671,6 +686,7 @@ class ChatSession {
 
   setBusy(b) {
     this.busy = b;
+    if (b) { clearTimeout(this.idleTimer); this.idleTimer = null; } // a request is going out: the cache is renewed, re-armed by noteCache()
     this.post({ type: 'busy', busy: b });
     clearInterval(this.ctxTimer);
     // this.ctxTimer = b ? setInterval(() => this.requestContext(), 5000) : null; // refresh the context bar while a turn runs
@@ -706,6 +722,7 @@ class ChatSession {
     this.setBusy(true);
     this.note('');
     this.agent('Sending...');
+    this.reqAt = Date.now();
     this.proc.stdin.write(JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } }) + '\n');
   }
 
@@ -852,6 +869,7 @@ class ChatSession {
   start() {
     this.chat.applied = { ...this.chat.settings, deepseek: deepseekOn() };
     this.appliedDsRev = dsEnvRev;
+    this.appliedCacheRev = cacheEnvRev;
     // stdio: permission prompts arrive as can_use_tool requests (see askPermission). --allow-dangerously-skip-permissions
     // only makes a live switch to bypass possible; it does not enable bypass.
     const extra = (cfg().get('extraPrompt') || '').trim();
@@ -889,6 +907,7 @@ class ChatSession {
   kill() {
     const p = this.proc;
     this.proc = null;
+    clearTimeout(this.idleTimer); this.idleTimer = null; this.idleCompacting = false;
     this.bg = [];
     this.running.clear();
     this.clearAsks();
@@ -928,7 +947,9 @@ class ChatSession {
         if (ev.subtype === 'init') { this.chat.sessionId = ev.session_id; this.agent('Waiting for Claude...'); }
         else if (ev.subtype === 'status') this.agent(ev.status === 'compacting' ? 'Compacting conversation...' : !ev.status || ev.status === 'requesting' ? 'Waiting for Claude...' : `${ev.status}...`);
         else if (ev.subtype === 'compact_boundary') {
-          this.push({ role: 'info', md: '> Context compacted' });
+          const m = ev.compact_metadata || {};
+          const pre = Number(m.pre_tokens) > 0 ? ` (was ${Math.round(m.pre_tokens / 1000)}k tokens)` : '';
+          this.push({ role: 'info', md: `> Context compacted${this.idleCompacting ? ' while idle, before the prompt cache expired' : m.trigger === 'auto' ? ' automatically' : m.trigger === 'manual' ? ' (manual)' : ''}${pre}` });
           this.chat.cache = { ...this.chat.cache, until: 0 }; // the old prefix is gone: cold until the next response
           this.postCache();
         }
@@ -975,7 +996,7 @@ class ChatSession {
 
   onStream(e) {
     switch (e.type) {
-      case 'message_start': this.setUsage(e.message.usage); break;
+      case 'message_start': this.reqAt ??= Date.now(); this.setUsage(e.message.usage); break; // turns the CLI starts itself have no earlier mark
       case 'message_delta': this.setUsage(e.usage); break;
       case 'content_block_start': {
         const b = e.content_block;
@@ -1012,15 +1033,54 @@ class ChatSession {
     this.requestContext();
   }
 
-  // Prompt cache: each request that reads or writes it renews the TTL, so it expires one TTL after the latest main-thread response.
+  // Prompt cache: each request that reads or writes it renews the TTL, counted from when the request was SENT (user turn written,
+  // tool results received, or message_start as a fallback), not from the end of the response (that overestimates by the generation time).
   // The CLI reports no expiry time; the TTL is the 5m/1h bucket of the latest cache write (reads alone keep the previous TTL).
   noteCache(u) {
+    const sent = this.reqAt ?? Date.now();
+    this.reqAt = undefined;
     if (!u || !(u.cache_read_input_tokens || u.cache_creation_input_tokens)) return;
     const w = u.cache_creation || {};
     const ttl = w.ephemeral_1h_input_tokens ? 3600e3 : w.ephemeral_5m_input_tokens ? 300e3 : this.chat.cache?.ttl;
     if (!ttl) return;
-    this.chat.cache = { ttl, until: Date.now() + ttl };
+    this.chat.cache = { ttl, until: sent + ttl };
     this.postCache();
+    this.armIdleCompact(sent, ttl);
+  }
+
+  // Idle compaction, same rule as the CLI's own (which only arms for attended entrypoints): shortly before a 1h cache goes cold,
+  // compact a big context while the cache still makes the summary request cheap. Fires at 0.9 x TTL after the last request was sent.
+  armIdleCompact(sent, ttl) {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (ttl !== 3600e3 || !this.proc || !cfg().get('idleCompact')) return;
+    const at = sent + 0.9 * ttl;
+    const until = sent + ttl;
+    this.idleTimer = setTimeout(() => this.idleCompact(at, until), Math.max(0, at - Date.now()));
+  }
+
+  idleCompact(at, until) {
+    this.idleTimer = null;
+    const late = Date.now() - at, used = this.chat.context?.used || 0, min = Math.max(100000, Number(cfg().get('idleCompactMinTokens')) || 200000);
+    const hot = w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95;
+    // Safety checks; the first failing one wins. "late": the timer fired after a sleep/suspend, so the cache may be cold already
+    // (compacting a cold context costs a full-price request) - the CLI uses the same 60 s limit.
+    const skip = !this.proc || this.disposed || !cfg().get('idleCompact') ? 'off'
+      : late > 60_000 ? `timer fired ${Math.round(late / 60000)} min late (computer asleep?), cache probably cold`
+      : this.busy || this.asks.size || this.restoring ? 'busy'
+      : this.chat.cache?.until !== until ? 'busy' // a newer request renewed the cache
+      : used < min ? 'small'
+      : hot(lastUsage?.five_hour) || hot(lastUsage?.seven_day) ? 'near the plan limit'
+      : null;
+    if (skip) {
+      if (skip.length > 10) this.note(`Idle compaction skipped: ${skip}`);
+      return;
+    }
+    this.idleCompacting = true;
+    this.setBusy(true);
+    this.agent('Compacting while idle, before the prompt cache expires...');
+    this.reqAt = Date.now();
+    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: '/compact' } }) + '\n');
   }
 
   // msLeft is a duration (the webview clock can differ); null = unknown.
@@ -1050,6 +1110,7 @@ class ChatSession {
 
   onToolResults(msg) {
     if (!Array.isArray(msg.content)) return;
+    this.reqAt = Date.now(); // the CLI sends the next request right after the tool results
     for (const b of msg.content) {
       const t = b.type === 'tool_result' && this.tools.get(b.tool_use_id);
       if (!t) continue;
@@ -1061,6 +1122,7 @@ class ChatSession {
 
   onResult(ev) {
     this.requestContext();
+    this.idleCompacting = false;
     const interrupted = this.interrupted, failed = !interrupted && (ev.is_error || (ev.subtype && ev.subtype !== 'success'));
     if (interrupted) {
       this.interrupted = false;
@@ -1255,6 +1317,10 @@ function activate(context) {
   checkForUpdate(); // compares `claude --version` with the npm registry; never installs on its own
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
+    if (['cacheTtl', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) {
+      cacheEnvRev++;
+      for (const s of ChatSession.sessions.values()) s.syncPending();
+    }
     if (!e.affectsConfiguration('claudeLite.deepseek')) return;
     // Endpoint/token/window: running processes hold the old values, so flag them for a restart (never a refetch:
     // typing a token would otherwise spawn a claude process per keystroke).
