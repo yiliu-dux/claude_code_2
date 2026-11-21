@@ -119,6 +119,7 @@ window.addEventListener('message', ({ data: m }) => {
       findReset(); // the log is rebuilt from scratch
       vscode.setState({ chatId: m.chatId });
       for (const [k, opts] of Object.entries(m.options)) {
+        if (!$(k)) continue; // thinking has no dropdown (set via claudeLite.defaultThinking)
         $(k).replaceChildren(...opts.map(([v, label]) => new Option(label, v)));
         $(k).value = m.settings[k] ?? '';
       }
@@ -225,7 +226,7 @@ $('model').addEventListener('change', () => {
 // Scroll wheel over a dropdown steps through its options (skipping disabled ones and "Custom...").
 // The host is told once the wheel settles, so scrolling through options doesn't produce a note per step.
 const wheelTimers = {};
-for (const k of ['model', 'effort', 'thinking', 'permissionMode']) {
+for (const k of ['model', 'effort', 'permissionMode']) {
   const sel = $(k);
   sel.addEventListener('wheel', e => {
     e.preventDefault();
@@ -251,6 +252,7 @@ $('md').onclick = () => vscode.postMessage({ type: 'transcript' });
 $('archive').onclick = () => vscode.postMessage({ type: 'archive' });
 $('chats').onclick = () => vscode.postMessage({ type: 'pickChat' });
 $('refreshModels').onclick = () => vscode.postMessage({ type: 'refreshModels' });
+$('restart').onclick = () => vscode.postMessage({ type: 'restart' });
 $('deepseek').onclick = () => vscode.postMessage({ type: 'toggleDeepseek' });
 $('settings').onclick = () => vscode.postMessage({ type: 'settings' });
 // ---------- slash command menu ----------
@@ -297,8 +299,56 @@ input.addEventListener('keydown', e => {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
-for (const k of ['effort', 'thinking', 'permissionMode'])
+for (const k of ['effort', 'permissionMode'])
   $(k).addEventListener('change', () => vscode.postMessage({ type: 'setting', key: k, value: $(k).value.trim() }));
+// ---------- dropdown popup ----------
+// The native <select> popup can't be styled (square, OS colors), so a click on a bottom-bar select opens our own list
+// instead. The <select> stays the source of truth: picking sets its value and fires 'change', so everything above works.
+const dd = document.createElement('div');
+dd.id = 'dd'; dd.hidden = true;
+document.body.appendChild(dd);
+let ddSel = null;
+const ddClose = () => { dd.hidden = true; ddSel = null; };
+function ddOpen(sel) {
+  ddSel = sel;
+  dd.replaceChildren(...[...sel.options].map(o => {
+    const d = document.createElement('div');
+    d.textContent = o.textContent;
+    if (o.disabled) d.className = 'off';
+    else {
+      if (o.value === sel.value) d.className = 'cur';
+      // one highlight: starts on the current option, follows the cursor, stays on the last hovered row
+      d.onmouseenter = () => { dd.querySelector('.cur')?.classList.remove('cur'); d.classList.add('cur'); };
+      d.onclick = () => {
+        const changed = sel.value !== o.value;
+        ddClose();
+        if (changed) { sel.value = o.value; sel.dispatchEvent(new Event('change')); }
+        sel.focus();
+      };
+    }
+    return d;
+  }));
+  dd.hidden = false;
+  const r = sel.getBoundingClientRect();
+  dd.style.minWidth = r.width + 'px';
+  dd.style.left = Math.max(4, Math.min(r.left, innerWidth - dd.offsetWidth - 4)) + 'px';
+  const h = dd.offsetHeight;
+  dd.style.top = (r.top - h - 4 >= 4 ? r.top - h - 4 : r.bottom + 4) + 'px'; // above the bar when it fits (the bar sits at the bottom)
+  dd.querySelector('.cur')?.scrollIntoView({ block: 'nearest' });
+}
+for (const k of ['model', 'effort', 'permissionMode']) {
+  $(k).addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); // no native popup
+    const same = ddSel === $(k) && !dd.hidden;
+    ddClose();
+    if (!same) { $(k).focus(); ddOpen($(k)); }
+  });
+}
+document.addEventListener('mousedown', e => { if (!dd.hidden && !dd.contains(e.target) && e.target !== ddSel) ddClose(); }, true);
+addEventListener('blur', ddClose);
+addEventListener('resize', ddClose);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !dd.hidden) { e.stopPropagation(); ddClose(); } }, true);
 // ---------- find bar ----------
 // The page owns Ctrl+F: VS Code's built-in webview find widget cannot be used here (claudeLite.chat
 // creates the panel with enableFindWidget: false) because hiding that widget focuses the webview, and

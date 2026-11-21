@@ -9,13 +9,10 @@
   <span class="sep"></span>
   <button id="refreshModels" title="Re-fetch the model list from the claude CLI">Refresh Models</button>
   <span class="sep"></span>
+  <button id="restart" title="Restart the claude process now (resumes this session) so changed model/effort/permission settings take effect. Kills background tasks.">Restart</button>
+  <span class="sep"></span>
   <button id="deepseek" title="Route every chat through DeepSeek's Anthropic-compatible API">DeepSeek: off</button>
-  <span class="sep"></span>
-  <div id="ctxgroup">
-    <div id="ctxwrap"><div id="bar"><div id="fill"></div></div><span id="ctxlabel">-</span><span id="cache" title="Prompt cache: while warm, the next message reads the conversation from cache (cheaper, faster). Estimated from the last response.">cache unknown</span></div>
-    <span id="rate">Usage: send a message to load</span>
-  </div>
-  <span class="sep"></span>
+  <span id="spacer"></span>
   <button id="archive" title="Archive this chat and close its tab">Archive</button>
   <span class="sep"></span>
   <button id="md" title="Open this chat's transcript as a Markdown file">Open as .md</button>
@@ -33,12 +30,13 @@
 <div id="bottom">
   <div id="grip" title="Drag to resize the message box (double-click to reset)"></div>
   <div id="asks"></div>
+  <div id="info">
+    <div id="ctxwrap"><span id="rate">Usage: send a message to load</span><div id="bar"><div id="fill"></div></div><span id="ctxlabel">-</span><span id="cache" title="Prompt cache: while warm, the next message reads the conversation from cache (cheaper, faster). Estimated from the last response.">cache unknown</span></div>
+  </div>
   <div id="opts">
-    <label>model <select id="model"><option value="">Loading models...</option></select></label>
-    <label>effort <select id="effort"></select></label>
-    <label>thinking <select id="thinking"></select></label>
-    <label>perms <select id="permissionMode"></select></label>
-    <div id="btns"><button id="send">Send</button><button id="stop" disabled>Stop</button></div>
+    <label title="Model"><select id="model"><option value="">Loading models...</option></select></label>
+    <label title="Effort"><select id="effort"></select></label>
+    <div id="btns"><label title="Permission mode"><select id="permissionMode"></select></label><button id="send">Send</button><button id="stop" disabled>Stop</button></div>
   </div>
   <div id="row">
     <div id="slash" hidden></div>

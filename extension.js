@@ -590,6 +590,11 @@ class ChatSession {
         break;
       case 'pickChat': vscode.commands.executeCommand('claudeLite.openChat'); break;
       case 'refreshModels': fetchModels(); break;
+      case 'restart':
+        if (this.busy) { this.note('Stop the current turn before restarting'); break; }
+        this.kill(); // the next message starts a fresh process (resuming the session) with the current settings
+        this.note(this.proc === null ? 'Restarted - the next message starts a fresh process' : '');
+        break;
       case 'toggleDeepseek': // global setting: onDidChangeConfiguration re-points every chat
         await cfg().update('deepseek.enabled', !deepseekOn(), vscode.ConfigurationTarget.Global); break;
       case 'settings': vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.claude-lite'); break;
