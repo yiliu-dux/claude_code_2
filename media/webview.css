@@ -66,6 +66,12 @@ body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
 /* .msg ul, .msg ol { padding-left: 2em; } */
 .msg pre { background: var(--vscode-textCodeBlock-background); padding: 8px; overflow-x: auto; }
 .msg code { font-family: var(--vscode-editor-font-family); }
+/* Headings as in the built-in markdown preview (h1/h2 get a divider) */
+.msg h1, .msg h2, .msg h3, .msg h4, .msg h5, .msg h6 { font-weight: 600; line-height: 1.25; margin: 24px 0 16px; }
+.msg h1 { font-size: 2em; } .msg h2 { font-size: 1.5em; } .msg h3 { font-size: 1.25em; } .msg h4 { font-size: 1em; } .msg h5 { font-size: .875em; } .msg h6 { font-size: .85em; }
+.msg h1, .msg h2 { padding-bottom: .3em; border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 25%, transparent); }
+/* Fallback if katex.min.css could not be located: never show the MathML copy of a formula */
+.katex-mathml { display: none; }
 .msg table { border-collapse: collapse; } .msg td, .msg th { border: 1px solid var(--vscode-panel-border); padding: 2px 6px; }
 
 /* bottom panel: options row (+ Send/Stop) | message box | status line, all in the --col column */

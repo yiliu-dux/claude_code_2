@@ -14,6 +14,8 @@ There is **no Node.js on the Windows side**, no `node_modules`, no bundler, no T
 
 - `extendMarkdownIt()` (exported through `activate()`'s return value, enabled by `markdown.markdownItPlugins` in package.json) lets `N. text` lines end a paragraph even when N is not 1. VS Code applies it to `markdown.api.render` and to the built-in preview, so the transcript `.md` files render the same in both. Untested against the real parser until reloaded; check a chat with `**Label**` directly followed by `4. item`.
 
+- **KaTeX / headings**: `webviewHtml()` links VS Code's own `katex.min.css` (built-in `vscode.markdown-math` extension, `notebook-out/`, added to `localResourceRoots`; CSP has `font-src`) via `{{katex}}`. Without it the MathML copy of each formula shows up as a second garbled line and math is too small. `webview.css` copies the built-in preview's heading rules (h1/h2 divider). Not visually verified.
+
 ## Build, install, verify
 
 ```powershell

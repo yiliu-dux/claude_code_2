@@ -1377,12 +1377,22 @@ function deactivate() {
 // ---------- webview ----------
 // The page lives in media/ (html + css + js); only the resource URIs are filled in here.
 const mediaDir = () => vscode.Uri.file(path.join(__dirname, 'media'));
-const webviewOptions = () => ({ enableScripts: true, localResourceRoots: [mediaDir()] });
+// VS Code's own KaTeX stylesheet + fonts (built-in markdown-math extension), the same ones the built-in preview uses.
+// markdown.api.render emits KaTeX HTML + MathML; without this css the MathML copy shows as a second, garbled formula.
+const katexDir = () => {
+  const ext = vscode.extensions.getExtension('vscode.markdown-math');
+  return ext ? vscode.Uri.joinPath(ext.extensionUri, 'notebook-out') : null;
+};
+const webviewOptions = () => ({ enableScripts: true, localResourceRoots: [mediaDir(), katexDir()].filter(Boolean) });
 
 function webviewHtml(webview) {
   const uri = f => webview.asWebviewUri(vscode.Uri.joinPath(mediaDir(), f)).toString();
+  const kd = katexDir();
+  const katex = kd && fs.existsSync(path.join(kd.fsPath, 'katex.min.css'))
+    ? `<link rel="stylesheet" href="${webview.asWebviewUri(vscode.Uri.joinPath(kd, 'katex.min.css'))}">` : '';
   return fs.readFileSync(path.join(__dirname, 'media', 'webview.html'), 'utf8')
     .replace(/\{\{cspSource\}\}/g, webview.cspSource)
+    .replace('{{katex}}', katex)
     .replace('{{css}}', uri('webview.css'))
     .replace('{{js}}', uri('webview.js'));
 }
