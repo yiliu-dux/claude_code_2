@@ -77,6 +77,17 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 .msg li, .msg li > p { margin: 1em 0; }
 .msg pre { background: var(--vscode-textCodeBlock-background); padding: 8px; overflow-x: auto; }
 .msg code { font-family: var(--vscode-editor-font-family); }
+.diff { --add: var(--vscode-terminal-ansiGreen, #23a55a); --del: var(--vscode-terminal-ansiRed, #e5484d); margin: 8px 0; padding: 4px 0; border-radius: 5px; overflow: hidden; background: var(--vscode-editor-background); font-family: var(--vscode-editor-font-family); }
+.diff { position: relative; }
+.diff button.dopen { position: absolute; top: 4px; right: 4px; z-index: 1; height: 18px; line-height: 18px; font-size: 11px; opacity: 0; }
+.diff:hover button.dopen { opacity: 1; }
+.dl { position: relative; padding: 0 8px 0 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dl::before { content: attr(data-s); position: absolute; left: 8px; color: var(--vscode-descriptionForeground); }
+.dl.add { background: color-mix(in srgb, var(--add) 30%, transparent); }
+.dl.del { background: color-mix(in srgb, var(--del) 30%, transparent); }
+.dl.note { color: var(--vscode-descriptionForeground); }
+.dl mark.w { color: inherit; border-radius: 5px; background: color-mix(in srgb, var(--del) 60%, transparent); }
+.dl.add mark.w { background: color-mix(in srgb, var(--add) 60%, transparent); }
 /* Headings as in the built-in markdown preview (h1/h2 get a divider) */
 .msg h1, .msg h2, .msg h3, .msg h4, .msg h5, .msg h6 { font-weight: 600; line-height: 1.25; margin: 24px 0 16px; }
 .msg h1 { font-size: 2em; } .msg h2 { font-size: 1.5em; } .msg h3 { font-size: 1.25em; } .msg h4 { font-size: 1em; } .msg h5 { font-size: .875em; } .msg h6 { font-size: .85em; }

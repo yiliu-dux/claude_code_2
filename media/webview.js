@@ -108,6 +108,12 @@ log.addEventListener('click', e => {
   e.preventDefault();
   vscode.postMessage({ type: 'open', file: a.dataset.file, line: +a.dataset.line || 1, col: +a.dataset.col || 1 });
 });
+// "Open diff" on an Edit block: the host opens VS Code's own diff editor for that message.
+log.addEventListener('click', e => {
+  const b = e.target.closest('button.dopen');
+  const msg = b && b.closest('.msg');
+  if (msg) vscode.postMessage({ type: 'diff', idx: +msg.id.slice(1) });
+});
 // During a turn, Send stays usable only for /btw (which runs alongside it).
 let busy = false;
 const isBtw = () => input.value.trim().startsWith('/btw ');

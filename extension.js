@@ -77,12 +77,139 @@ function fence(lang, s) {
   return `${t}${lang}\n${s}\n${t}`;
 }
 
+// ---------- Edit diffs (webview only; the stored md keeps the plain ```diff fence) ----------
+
+// Diff of two arrays: [[op, item], ...] with op ' ' (same), '-' or '+'. The common head and tail are trimmed first,
+// and a huge middle part is not diffed (all removed + all added).
+function diffSeq(a, b) {
+  let s = 0, ea = a.length, eb = b.length;
+  while (s < ea && s < eb && a[s] === b[s]) s++;
+  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const out = a.slice(0, s).map(x => [' ', x]);
+  const A = a.slice(s, ea), B = b.slice(s, eb), n = A.length, m = B.length;
+  if (n * m > 2e6) {
+    A.forEach(x => out.push(['-', x]));
+    B.forEach(x => out.push(['+', x]));
+  } else {
+    const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (A[i] === B[j]) { out.push([' ', A[i]]); i++; j++; }
+      else if (L[i + 1][j] >= L[i][j + 1]) out.push(['-', A[i++]]);
+      else out.push(['+', B[j++]]);
+    }
+    while (i < n) out.push(['-', A[i++]]);
+    while (j < m) out.push(['+', B[j++]]);
+  }
+  for (let k = ea; k < a.length; k++) out.push([' ', a[k]]);
+  return out;
+}
+
+// Highlights the changed words of a removed/added line pair. Returns null when the two lines share too little
+// (then the whole-line colors are clearer than a patchwork of marks).
+function wordDiff(o, n) {
+  const tok = s => s.match(/\w+|\s+|[^\w\s]/g) || [];
+  const ops = diffSeq(tok(o), tok(n));
+  const same = ops.reduce((k, [op, t]) => k + (op === ' ' ? t.length : 0), 0);
+  if (same < 0.4 * Math.max(o.length, n.length)) return null;
+  // Runs: {same} or {o, n} (changed text on each side). Adjacent changes become one run, and a short punctuation/space-only
+  // match between two changes (a stray "`" or ", " that happens to occur on both sides) is absorbed, so one continuous
+  // insertion is one highlight instead of a patchwork.
+  const runs = [];
+  for (const [op, t] of ops) {
+    const last = runs[runs.length - 1];
+    if (op === ' ') { if (last && last.same != null) last.same += t; else runs.push({ same: t }); }
+    else {
+      const r = last && last.same == null ? last : runs[runs.push({ o: '', n: '' }) - 1];
+      r[op === '-' ? 'o' : 'n'] += t;
+    }
+  }
+  for (let i = runs.length - 2; i > 0; i--) {
+    const r = runs[i];
+    if (r.same != null && r.same.length <= 3 && !/\w/.test(r.same) && runs[i - 1].same == null && runs[i + 1].same == null) {
+      const a = runs[i - 1], b = runs[i + 1];
+      a.o += r.same + b.o; a.n += r.same + b.n;
+      runs.splice(i, 2);
+    }
+  }
+  let oh = '', nh = '';
+  for (const r of runs) {
+    if (r.same != null) { oh += esc(r.same); nh += esc(r.same); continue; }
+    if (r.o) oh += `<mark class="w">${esc(r.o)}</mark>`;
+    if (r.n) nh += `<mark class="w">${esc(r.n)}</mark>`;
+  }
+  return [oh, nh];
+}
+
+// text = the body of toolMd()'s diff fence: old lines prefixed "- ", then new lines prefixed "+ ", optionally a "... (N more chars)" note.
+function diffHtml(text) {
+  const oldL = [], newL = [];
+  let note = '';
+  for (const l of text.split('\n')) {
+    if (l === '+' || l.startsWith('+ ')) newL.push(l.slice(2));
+    else if (l === '-' || l.startsWith('- ')) oldL.push(l.slice(2));
+    else note += (note && '\n') + l;
+  }
+  if (oldL.length === 1 && oldL[0] === '') oldL.length = 0; // empty old_string (new content only)
+  const row = (cls, sign, html) => `<div class="dl ${cls}" data-s="${sign}">${html || ' '}</div>`;
+  const ops = diffSeq(oldL, newL);
+  let rows = '';
+  for (let i = 0; i < ops.length;) {
+    if (ops[i][0] === ' ') { rows += row('ctx', ' ', esc(ops[i++][1])); continue; }
+    const dels = [], adds = [];
+    while (i < ops.length && ops[i][0] !== ' ') (ops[i][0] === '-' ? dels : adds).push(ops[i++][1]);
+    const k = Math.min(dels.length, adds.length);
+    const dh = dels.map(esc), ah = adds.map(esc);
+    for (let j = 0; j < k; j++) { const w = wordDiff(dels[j], adds[j]); if (w) [dh[j], ah[j]] = w; }
+    rows += dh.map(h => row('del', '-', h)).join('') + ah.map(h => row('add', '+', h)).join('');
+  }
+  if (note) rows += row('note', ' ', esc(note));
+  return `<div class="diff"><button class="dopen" title="Open this change in VS Code's diff editor">Open diff</button>${rows}</div>`;
+}
+
+// Native diff editor for an Edit block: the two sides are virtual documents (scheme claudelite-diff), kept in memory.
+const diffDocs = new Map();
+const diffProvider = { provideTextDocumentContent: uri => diffDocs.get(uri.query) ?? '' };
+// Old chats have no stored `edit`; rebuild both sides from the (possibly truncated) ```diff fence in the md.
+function editSides(m) {
+  if (m.edit) return m.edit;
+  const mm = /^(`{3,})diff\n([\s\S]*?)\n\1$/m.exec(m.md || '');
+  if (!mm) return null;
+  const o = [], n = [];
+  for (const l of mm[2].split('\n')) {
+    if (l === '+' || l.startsWith('+ ')) n.push(l.slice(2));
+    else if (l === '-' || l.startsWith('- ')) o.push(l.slice(2));
+  }
+  return { old: o.join('\n'), new: n.join('\n') };
+}
+function openEditDiff(m) {
+  const sides = editSides(m);
+  if (!sides) return false;
+  const base = path.basename(m.file || 'edit');
+  const mk = (side, text) => {
+    const key = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}${side}`;
+    diffDocs.set(key, text);
+    return vscode.Uri.from({ scheme: 'claudelite-diff', path: `/${base}`, query: key });
+  };
+  vscode.commands.executeCommand('vscode.diff', mk('o', sides.old), mk('n', sides.new), `${base} (Edit)`, { viewColumn: vscode.ViewColumn.Beside, preview: false });
+  return true;
+}
+
 // User text is shown verbatim: markdown would collapse repeated blank lines and turn a line starting
 // with "# " into a heading. Everything the agent writes (assistant/tool/info) is markdown and renders through the CLI's renderer.
+// Tool messages: the ```diff fence (Edit) is swapped for a placeholder before rendering and replaced by diffHtml() afterwards.
+const DIFF_MARK = 'CLAUDELITEDIFFPLACEHOLDER';
 async function render(md, role) {
   if (role === 'user') return `<p>${esc(md)}</p>`;
-  try { return await vscode.commands.executeCommand('markdown.api.render', md); }
-  catch { return `<pre>${esc(md)}</pre>`; }
+  let diff = null, src = md;
+  if (role === 'tool') src = md.replace(/^(`{3,})diff\n([\s\S]*?)\n\1$/m, (_, __, t) => { diff = diffHtml(t); return DIFF_MARK; });
+  try {
+    const html = await vscode.commands.executeCommand('markdown.api.render', src);
+    // the renderer may add attributes to the <p> (class="code-line" data-line=...), so match any
+    return diff ? html.replace(new RegExp(`<p\\b[^>]*>\\s*${DIFF_MARK}\\s*</p>|${DIFF_MARK}`), () => diff) : html;
+  } catch { return `<pre>${esc(md)}</pre>`; }
 }
 
 // ---------- clickable file paths in rendered output ----------
@@ -652,6 +779,11 @@ class ChatSession {
       }
       case 'transcript': openTranscript(this.chat); break;
       case 'navigate': vscode.commands.executeCommand(m.back ? 'workbench.action.navigateBack' : 'workbench.action.navigateForward'); break;
+      case 'diff': {
+        const msg = this.chat.messages[m.idx];
+        if (!msg || msg.role !== 'tool' || !openEditDiff(msg)) this.note('Error: no diff to open for this message');
+        break;
+      }
       case 'open': {
         const pos = new vscode.Position(Math.max(0, m.line - 1), Math.max(0, m.col - 1));
         vscode.commands.executeCommand('vscode.open', vscode.Uri.file(m.file), { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(pos, pos) })
@@ -1071,7 +1203,8 @@ class ChatSession {
       } else if (b.type === 'tool_use') {
         const started = Date.now();
         const file = b.input?.file_path || b.input?.notebook_path; // remembered for link resolution, see touchedFiles()
-        this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started), ...(file && { file }) }), block: b, started });
+        const i = b.input || {}, edit = i.old_string != null && i.new_string != null ? { old: String(i.old_string), new: String(i.new_string) } : null; // full text for "Open diff"
+        this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started), ...(file && { file }), ...(edit && { edit }) }), block: b, started });
         this.running.set(b.id, toolLabel(b));
       }
     }
@@ -1360,6 +1493,7 @@ function activate(context) {
   usageItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   usageItem.command = 'claudeLite.openChat';
   globalState = context.globalState;
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('claudelite-diff', diffProvider));
   showUsage(globalState.get('usage'));
   fetchModels(); // fetched fresh on every VS Code start (no tokens used); validates defaults when done
   checkForUpdate(); // compares `claude --version` with the npm registry; never installs on its own
