@@ -116,8 +116,10 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #opts label { display: flex; align-items: center; font-size: 12px; } /* no opacity here: it would blend the select's background with the box behind it */
 /* compact pills: no captions (the tooltip names each one), transparent until hovered */
 /* VS Code's dropdown colors; width follows the selected option (field-sizing), the popup sizes to its options */
-/* no border or chevron; resting background matches the bottom bar, hover uses the button hover color */
-#opts select { field-sizing: content; appearance: none; -webkit-appearance: none; border: 0; padding: 0 8px; cursor: pointer; background: var(--vscode-editorWidget-background); color: var(--vscode-button-secondaryForeground); }
+/* no border; chevron drawn by the label's ::after (currentColor follows the theme); resting background matches the bottom bar, hover uses the button hover color */
+#opts label { position: relative; color: var(--vscode-button-secondaryForeground); }
+#opts label::after { content: ""; position: absolute; right: 8px; top: 50%; width: 4px; height: 4px; margin-top: -4px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); pointer-events: none; }
+#opts select { field-sizing: content; appearance: none; -webkit-appearance: none; border: 0; padding: 0 22px 0 8px; cursor: pointer; background: var(--vscode-editorWidget-background); color: var(--vscode-button-secondaryForeground); }
 /* Send/Stop and the selects take the bottom bar's background (#bottom); hover still uses the secondary hover color */
 #opts button { background: var(--vscode-editorWidget-background); }
 #opts select:hover:not(:disabled), #opts button:hover:not(:disabled) { background: var(--vscode-button-secondaryHoverBackground); }
