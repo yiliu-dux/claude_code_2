@@ -43,7 +43,8 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #rate .pct { color: var(--vscode-foreground); }
 
 /* find bar (the page's own Ctrl+F - see the find section in webview.js), right-aligned like VS Code's */
-#find { position: absolute; top: var(--top-h, 40px); left: 0; right: 0; z-index: 3; display: none; gap: 6px; align-items: center; justify-content: flex-end; padding: 4px 12px; background: var(--vscode-editorWidget-background); border-bottom: 1px solid var(--vscode-panel-border); }
+/* floating like #top/#bottom, but only as wide as its content; right edge lines up with the bars' right edge */
+#find { position: absolute; top: var(--top-h, 40px); right: max(15px, calc((100% - var(--col)) / 2)); z-index: 3; display: none; gap: 6px; align-items: center; padding: 6px 12px; box-sizing: border-box; background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-panel-border); border-radius: 5px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.36)); }
 #find.on { display: flex; }
 #find > * { height: 22px; line-height: 22px; font-size: 12px; box-sizing: border-box; }
 #findinput { flex: 0 1 280px; padding: 0 6px; border-radius: 5px; font-family: inherit; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }
