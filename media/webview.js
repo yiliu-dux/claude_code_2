@@ -12,8 +12,15 @@ const atBottom = () => scroller.scrollTop + scroller.clientHeight >= scroller.sc
 let pinnedTop = -1;
 const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; pinnedTop = scroller.scrollTop; };
 scroller.addEventListener('scroll', () => { if (scroller.scrollTop !== pinnedTop) stick = atBottom(); });
-// The log area shrinks when the message box grows; stay pinned if we were at the bottom.
-new ResizeObserver(() => { if (stick) toBottom(); }).observe(scroller);
+// The top and bottom bars float over the full-page scroller: its padding follows their measured heights (+ 8px margin),
+// e.g. when the message box grows. Stay pinned if we were at the bottom.
+const barsFit = () => {
+  document.body.style.setProperty('--top-h', ($('top').offsetHeight + 16) + 'px');
+  document.body.style.setProperty('--bot-h', ($('bottom').offsetHeight + 16) + 'px');
+  if (stick) toBottom();
+};
+const barsObs = new ResizeObserver(barsFit);
+barsObs.observe($('top')); barsObs.observe($('bottom')); barsObs.observe(scroller);
 
 // Message box: grows with its content up to 10 lines; the top-edge grip sets a manual minimum height.
 let manualH = 0;
@@ -27,6 +34,12 @@ function autoResize() {
   scroller.scrollTop = top;
 }
 input.addEventListener('input', () => { autoResize(); syncSend(); });
+// clicking empty space in the box (e.g. the controls row) focuses the text area; controls keep their own behavior
+$('row').addEventListener('mousedown', e => {
+  if (e.target.closest('select, button, textarea, #slash')) return;
+  e.preventDefault();
+  input.focus();
+});
 const grip = $('grip');
 grip.addEventListener('pointerdown', e => {
   e.preventDefault();
@@ -40,6 +53,15 @@ grip.addEventListener('pointerdown', e => {
 });
 grip.addEventListener('dblclick', () => { manualH = 0; autoResize(); });
 
+// Message age as elapsed time down to minutes ("<1m ago", "5m ago", "2h 5m ago", "1d 3h 5m ago"); refreshed every 30 s.
+function ago(ts) {
+  const min = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+  if (min < 1) return '<1m ago';
+  const d = Math.floor(min / 1440), h = Math.floor(min % 1440 / 60), mm = min % 60;
+  return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + mm + 'm ago';
+}
+setInterval(() => { for (const t of document.querySelectorAll('.ts[data-ts]')) t.textContent = ago(+t.dataset.ts); }, 30000);
+
 function upsert(m) {
   let el = $('m' + m.idx);
   if (!el) { el = document.createElement('div'); el.id = 'm' + m.idx; log.appendChild(el); }
@@ -48,12 +70,22 @@ function upsert(m) {
   el.innerHTML = m.html;
   if (open) { const d = el.querySelector('details'); if (d) d.open = true; }
   if (isFinding()) findSoon(); // keep the match list in step with new/updated output
+  // user messages: the label is its own row above the box (id t<idx>), outside it
+  let row = $('t' + m.idx);
+  if (m.role !== 'user' || !m.ts) row?.remove();
   if (m.ts) {
-    const t = document.createElement('span');
+    const t = m.role === 'user' ? (row || document.createElement('div')) : document.createElement('span');
     t.className = 'ts';
-    t.textContent = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    t.dataset.ts = m.ts;
+    t.textContent = ago(m.ts);
     t.title = new Date(m.ts).toLocaleString();
-    el.prepend(t);
+    if (m.role === 'user') { t.id = 't' + m.idx; t.classList.add('userts'); if (!row) el.before(t); }
+    else {
+      // assistant text: inline at the start of the first paragraph; other first blocks get the label on its own line above
+      const first = el.firstElementChild;
+      if (first && first.tagName === 'P') first.prepend(t);
+      else { t.classList.add('blk'); el.prepend(t); }
+    }
   }
   if (m.role === 'user' && !m.rewound) {
     const bar = document.createElement('span');
@@ -89,27 +121,39 @@ function showAgent() {
 }
 setInterval(() => { if (busy) showAgent(); }, 1000);
 const setNote = text => { $('note').textContent = $('note').title = text; };
+const divider = () => { const d = document.createElement('span'); d.className = 'div'; return d; };
 function setCtx(c) {
   const pct = Math.min(100, 100 * c.used / c.window);
-  $('fill').style.width = pct + '%';
-  $('fill').style.background = pct < 50 ? 'var(--vscode-charts-green)' : pct < 80 ? 'var(--vscode-charts-yellow)' : 'var(--vscode-charts-red)';
-  $('ctxlabel').textContent = fmt(c.used) + ' / ' + fmt(c.window) + ' (' + pct.toFixed(0) + '%)';
+  const p = document.createElement('span');
+  p.textContent = pct.toFixed(0) + '%';
+  if (pct >= 50) p.className = 'crit'; else if (pct >= 20) p.className = 'warn';
+  const w = document.createElement('span'); w.className = 'total'; w.textContent = ' (' + fmt(c.used) + ' / ' + fmt(c.window) + ')';
+  $('ctxlabel').replaceChildren(p, w);
   $('ctxwrap').title = (c.model || '') + ' - ' + c.used.toLocaleString() + ' tokens';
 }
 // Prompt cache countdown: the host sends the time left (null = unknown), the page counts down on its own clock.
-let cacheEnd = null;
+let cacheEnd = null, cacheTtl = null;
 function showCache() {
   const left = cacheEnd === null ? null : cacheEnd - Date.now();
-  $('cache').textContent = 'cache ' + (left === null ? 'unknown' : left > 0 ? 'warm ' + Math.ceil(left / 60000) + 'm' : 'cold');
+  const name = document.createElement('span'); name.className = 'name';
+  name.textContent = 'cache ' + (left === null ? 'unknown' : left > 0 ? 'warm' : 'cold');
+  const ttl = cacheTtl ? (cacheTtl >= 3600e3 ? cacheTtl / 3600e3 + 'h' : Math.round(cacheTtl / 60e3) + 'm') : '';
+  const grey = [left > 0 ? Math.ceil(left / 60000) + 'm' : '', ttl].filter(Boolean).join(' / ');
+  $('cache').replaceChildren(name, grey ? ' (' + grey + ')' : '');
 }
 setInterval(showCache, 5000);
 // Usage text with the "NN%" parts highlighted (odd split() items are the captured percentages).
 function setRate({ text, title }) {
   const el = $('rate');
-  el.replaceChildren(...text.split(/(\d+%)/).map((s, i) => {
-    if (!(i % 2)) return s;
-    const b = document.createElement('span'); b.className = 'pct'; b.textContent = s; return b;
-  }));
+  const kids = [];
+  text.split(' | ').forEach((part, n) => {
+    if (n) kids.push(divider());
+    part.split(/(\d+%)/).forEach((s, i) => {
+      if (!(i % 2)) { if (s) kids.push(s); return; }
+      const b = document.createElement('span'); b.className = 'pct'; b.textContent = s; kids.push(b);
+    });
+  });
+  el.replaceChildren(...kids);
   el.title = title;
 }
 
@@ -142,7 +186,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'askGone': $('ask_' + m.id)?.remove(); break;
     case 'prefill': input.value = m.text; autoResize(); syncSend(); input.focus(); break;
     case 'ctx': setCtx(m); break;
-    case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; showCache(); break;
+    case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; cacheTtl = m.ttl; showCache(); break;
     case 'agent': agentMsg = { text: m.text, since: Date.now() - m.age }; showAgent(); break;
     case 'note': setNote(m.text); break;
     case 'rate': setRate(m); break;
@@ -255,6 +299,12 @@ $('refreshModels').onclick = () => vscode.postMessage({ type: 'refreshModels' })
 $('restart').onclick = () => vscode.postMessage({ type: 'restart' });
 $('deepseek').onclick = () => vscode.postMessage({ type: 'toggleDeepseek' });
 $('settings').onclick = () => vscode.postMessage({ type: 'settings' });
+// top-right menu: opens on its button, closes on any item click, outside click or Escape
+const menu = $('menu');
+$('menubtn').onclick = e => { e.stopPropagation(); menu.hidden = !menu.hidden; };
+menu.addEventListener('click', () => { menu.hidden = true; });
+document.addEventListener('click', e => { if (!menu.contains(e.target)) menu.hidden = true; });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.hidden = true; });
 // ---------- slash command menu ----------
 // Wrapper-handled commands first, then the CLI's list (models message). While a turn runs only /btw works.
 const WRAPPER = [

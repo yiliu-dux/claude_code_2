@@ -496,9 +496,9 @@ function showUsage(w) {
   if (w) lastUsage = w;
   if (!lastUsage || !usageItem) return;
   const parts = [['5h', lastUsage.five_hour], ['7d', lastUsage.seven_day]].map(([k, x]) =>
-    !x ? `${k} ?` :
-    x.resetsAt && x.resetsAt * 1000 <= Date.now() ? `${k} 0% (reset)` :
-    `${Math.round(x.utilization * 100)}% (${x.resetsAt ? relIn(x.resetsAt) : '?'})`);
+    !x ? `(? / ${k})` :
+    x.resetsAt && x.resetsAt * 1000 <= Date.now() ? `0% (reset / ${k})` :
+    `${Math.round(x.utilization * 100)}% (${x.resetsAt ? relIn(x.resetsAt) : '?'} / ${k})`);
   const text = parts.join(' | ');
   const at = x => (x?.resetsAt ? new Date(x.resetsAt * 1000).toLocaleString() : '?');
   const title = `Claude plan usage (updated after each turn)\n5-hour window resets ${at(lastUsage.five_hour)}\nWeekly window resets ${at(lastUsage.seven_day)}`;
@@ -1091,7 +1091,7 @@ class ChatSession {
   // msLeft is a duration (the webview clock can differ); null = unknown.
   postCache() {
     const c = this.chat.cache;
-    this.post({ type: 'cache', msLeft: c ? c.until - Date.now() : null });
+    this.post({ type: 'cache', msLeft: c ? c.until - Date.now() : null, ttl: c?.ttl || null });
   }
 
   // Status for the tools still waiting for a result; none left = Claude is on the next request.
