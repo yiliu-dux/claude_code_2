@@ -44,10 +44,10 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 
 /* find bar (the page's own Ctrl+F - see the find section in webview.js), right-aligned like VS Code's */
 /* floating like #top/#bottom, but only as wide as its content; right edge lines up with the bars' right edge */
-#find { position: absolute; top: var(--top-h, 40px); right: max(15px, calc((100% - var(--col)) / 2)); z-index: 3; display: none; gap: 6px; align-items: center; padding: 6px 12px; box-sizing: border-box; background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-panel-border); border-radius: 5px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.36)); }
+#find { position: absolute; top: var(--top-h, 40px); right: max(15px, calc((100% - var(--col)) / 2)); z-index: 3; display: none; gap: 6px; align-items: center; padding: 5px 12px; /* 5 + 24 (input) + 5 + 2 border = 36px, same as #top (6 + 22 + 6 + 2) */ box-sizing: border-box; background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-panel-border); border-radius: 5px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.36)); }
 #find.on { display: flex; }
 #find > * { height: 22px; line-height: 22px; font-size: 12px; box-sizing: border-box; }
-#findinput { flex: 0 1 280px; padding: 0 6px; border-radius: 5px; font-family: inherit; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }
+#findinput { flex: 0 1 280px; height: 24px; line-height: 22px; padding: 0 6px; border-radius: 5px; font-family: inherit; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }
 #findcount { color: var(--vscode-descriptionForeground); min-width: 56px; text-align: right; }
 /* every match yellow, the one you are on orange, both with black text so they stay readable.
    These are fixed on purpose: a theme's find/chart colors read as muted tan or brown in many themes. */
@@ -65,13 +65,15 @@ body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
 .msg .ts { margin-right: 8px; font-size: 12px; white-space: nowrap; opacity: .7; }
 .ts.userts { margin: 10px 0 -6px; font-size: 12px; opacity: .7; }
 .msg .ts.blk { display: block; margin: 0 0 2px; }
-.msg.user { background: var(--vscode-textBlockQuote-background); border-left: 3px solid var(--vscode-textLink-foreground); padding: 6px 10px; border-radius: 5px; }
+.msg.user { background: var(--vscode-textBlockQuote-background); border-left: 3px solid var(--vscode-textLink-foreground); padding: 8px 12px; border-radius: 5px; }
 .msg.user p { margin-block: 0; white-space: pre-wrap; }
 .msg .acts { position: absolute; top: 5px; right: 5px; display: none; gap: 0; background: var(--vscode-editor-background); border-radius: 5px; }
 .msg:hover .acts { display: flex; }
 .msg.tool { font-size: 12px; opacity: .9; margin: 4px 0; }
 .msg.tool summary { cursor: pointer; }
 .msg.info { opacity: .85; }
+.msg blockquote { margin: 0; padding: 4px 12px; border-radius: 5px; background: var(--vscode-textBlockQuote-background); border: 0; border-left: 3px solid var(--vscode-charts-orange); }
+.msg blockquote p { margin: 4px 0; }
 .msg.btw { border: 1px dashed var(--vscode-panel-border); padding: 2px 12px; opacity: .9; }
 .msg.rewound { opacity: .5; filter: grayscale(1); }
 /* spacing close to VS Code's markdown preview */
