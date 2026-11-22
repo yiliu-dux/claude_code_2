@@ -1,7 +1,8 @@
-/* page = fixed-height column: top bar | scrolling log | bottom panel (only #scroller scrolls) */
-/* --col = width of the centered column shared by the log and the bottom panel, so their edges line up */
+/* page = #scroller (the only scrolling element, fills the page) with #top, #find and #bottom floating over it */
+/* --col = width of the centered column shared by the log and the bottom panel, so their edges line up; --inner = the content width inside the bottom panel */
+/* the find colors are fixed on purpose: a theme's find/chart colors read as muted tan or brown in many themes */
 html, body { height: 100%; }
-body { --col: 980px; padding: 0; margin: 0; display: flex; flex-direction: column; overflow: hidden; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); background: transparent; }
+body { --col: 980px; --inner: calc(var(--col) - 24px); --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; padding: 0; margin: 0; overflow: hidden; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); background: transparent; }
 html { background: transparent; }
 a { color: var(--vscode-textLink-foreground); cursor: pointer; }
 select, textarea, button, pre, code, details, .msg.btw { border-radius: 5px; }
@@ -17,9 +18,9 @@ button.on { background: var(--vscode-button-background); color: var(--vscode-but
 select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inherit; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }
 
 /* top bar: every item uses the same 22px line box, so all their text shares one baseline */
-#top { flex: none; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 12px; background: var(--vscode-editorWidget-background); }
+#top { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 12px; background: var(--vscode-editorWidget-background); }
 #top, #bottom { box-sizing: border-box; width: min(var(--col), calc(100% - 30px)); /* 15px each side = 3px gap + 9px scrollbar + 3px gap; the right side clears the scrollbar, the left mirrors it so the bars stay centered */ margin-left: auto; margin-right: auto; border: 1px solid var(--vscode-panel-border); border-radius: 5px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.36)); }
-#top { position: absolute; top: 8px; left: 0; right: 0; }
+#top { position: absolute; top: 8px; left: 0; right: 0; z-index: 2; }
 #top > * { height: 22px; line-height: 22px; font-size: 12px; box-sizing: border-box; }
 .sep { width: 1px; align-self: stretch; height: auto !important; background: var(--vscode-foreground); }
 #spacer { flex: 1; }
@@ -29,8 +30,7 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #menu[hidden] { display: none; }
 #menu button { text-align: left; }
 #ctxwrap { flex: 1; min-width: max-content; display: flex; gap: 8px; align-items: center; }
-#ctxlabel { margin-left: auto; min-width: max-content; }
-#ctxlabel { color: var(--vscode-foreground); }
+#ctxlabel { margin-left: auto; min-width: max-content; color: var(--vscode-foreground); }
 #ctxlabel .total { color: var(--vscode-descriptionForeground); }
 .div { display: inline-block; width: 1px; height: 14px; background: var(--vscode-foreground); vertical-align: middle; margin: 0 8px; }
 #ctxwrap > .div { margin: 0; }
@@ -49,9 +49,7 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #find > * { height: 22px; line-height: 22px; font-size: 12px; box-sizing: border-box; }
 #findinput { flex: 0 1 280px; height: 24px; line-height: 22px; padding: 0 6px; border-radius: 5px; font-family: inherit; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }
 #findcount { color: var(--vscode-descriptionForeground); min-width: 56px; text-align: right; }
-/* every match yellow, the one you are on orange, both with black text so they stay readable.
-   These are fixed on purpose: a theme's find/chart colors read as muted tan or brown in many themes. */
-body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
+/* every match yellow, the one you are on orange, both with black text so they stay readable (colors: see body) */
 ::highlight(cl-found) { background-color: var(--find-all); color: var(--find-fg); }
 ::highlight(cl-current) { background-color: var(--find-cur); color: var(--find-fg); }
 
@@ -59,8 +57,8 @@ body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
 /* the scroller fills the whole page and the bars float over it (padding = measured bar heights, set in webview.js), so nothing - not even the timestamps in the side margin - is clipped at the bars' edges */
 #scroller { outline: none; position: absolute; inset: 0; padding-top: var(--top-h, 40px); padding-bottom: var(--bot-h, 160px); box-sizing: border-box; overflow-y: auto; scrollbar-gutter: stable both-edges; /* equal gutter left and right, so the log centers on the full width like the bars */ }
 #log { box-sizing: border-box; max-width: var(--col); margin: 0 auto; padding: 8px 12px 16px; }
-.msg { margin: 10px 0; line-height: 1.5; }
-.msg { position: relative; overflow-wrap: anywhere; }
+/* spacing close to VS Code's markdown preview */
+.msg { position: relative; margin: 10px 0; line-height: 1.7; overflow-wrap: anywhere; }
 /* elapsed-time label, inline at the start of the message (own line when the message does not start with a paragraph) */
 .msg .ts { margin-right: 8px; font-size: 12px; white-space: nowrap; opacity: .7; }
 .ts.userts { margin: 10px 0 -6px; font-size: 12px; opacity: .7; }
@@ -76,11 +74,7 @@ body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
 .msg blockquote p { margin: 4px 0; }
 .msg.btw { border: 1px dashed var(--vscode-panel-border); padding: 2px 12px; opacity: .9; }
 .msg.rewound { opacity: .5; filter: grayscale(1); }
-/* spacing close to VS Code's markdown preview */
-.msg { line-height: 1.7; }
-.msg li { margin: 1em 0; }
-.msg li > p { margin: 1em 0; }
-/* .msg ul, .msg ol { padding-left: 2em; } */
+.msg li, .msg li > p { margin: 1em 0; }
 .msg pre { background: var(--vscode-textCodeBlock-background); padding: 8px; overflow-x: auto; }
 .msg code { font-family: var(--vscode-editor-font-family); }
 /* Headings as in the built-in markdown preview (h1/h2 get a divider) */
@@ -93,14 +87,14 @@ body { --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; }
 
 /* bottom panel: options row (+ Send/Stop) | message box | status line, all in the --col column */
 #bottom { position: absolute; bottom: 8px; left: 0; right: 0; z-index: 2; padding: 8px 12px; background: var(--vscode-editorWidget-background); }
-#info { max-width: calc(var(--col) - 24px); margin: 0 auto 6px; font-size: 12px; }
+#info { max-width: var(--inner); margin: 0 auto 6px; font-size: 12px; }
 #info #ctxwrap { height: 22px; line-height: 22px; }
-#row, #status { max-width: calc(var(--col) - 24px); margin: 0 auto; }
+#row, #status { max-width: var(--inner); margin: 0 auto; }
 /* drag handle on the panel's top edge: drag up to make the message box taller, double-click to reset */
 #grip { position: absolute; top: -4px; left: 0; right: 0; height: 8px; cursor: ns-resize; z-index: 3; }
 #grip:hover, #grip.drag { background: var(--vscode-focusBorder); opacity: .5; }
 /* permission cards (tool approval requests) above the options row */
-#asks { max-width: calc(var(--col) - 24px); margin: 0 auto; }
+#asks { max-width: var(--inner); margin: 0 auto; }
 .ask { margin-bottom: 8px; padding: 8px; border-radius: 5px; border: 1px solid var(--vscode-focusBorder); background: var(--vscode-editor-background); }
 .ask b { display: block; margin-bottom: 4px; overflow-wrap: anywhere; }
 .ask pre { margin: 0 0 8px; padding: 6px; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--vscode-editor-font-family); background: var(--vscode-textCodeBlock-background); }

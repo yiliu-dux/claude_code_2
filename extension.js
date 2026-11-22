@@ -93,14 +93,18 @@ const LOC = String.raw`(?::(\d+)(?::(\d+))?|#L(\d+)(?:C(\d+))?)?`;
 const PATH_RE = new RegExp(String.raw`(?<![\w/\\.~:-])(${PATH})${LOC}`, 'g');
 const HREF_RE = new RegExp(`^(${PATH})${LOC}$`);
 
-let wslCache;
-function wslInfo() { // { root: '\\wsl.localhost\<distro>\', home: '/home/<user>' }, or null
-  if (wslCache === undefined) try {
-    const [root, home] = cp.execFileSync('wsl.exe', ['--', 'sh', '-c', 'wslpath -w /; echo "$HOME"'],
-      { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim().split(/\r?\n/);
-    wslCache = { root, home };
-  } catch { wslCache = null; }
-  return wslCache;
+let wslCache, wslPending;
+// { root: '\\wsl.localhost\<distro>\', home: '/home/<user>' }, or null. Resolved once, asynchronously (never blocks the
+// extension host); linkPaths() awaits wslReady() first, so this sync getter only sees the cached value.
+function wslInfo() { return wslCache ?? null; }
+function wslReady() {
+  if (wslCache !== undefined) return Promise.resolve(wslCache);
+  return wslPending ??= new Promise(resolve => {
+    cp.execFile('wsl.exe', ['--', 'sh', '-c', 'wslpath -w /; echo "$HOME"'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, out) => {
+      const [root, home] = err ? [] : out.trim().split(/\r?\n/);
+      resolve(wslCache = root && home ? { root, home } : null);
+    });
+  });
 }
 
 // Maps a path as the agent wrote it to an existing file this extension host can open, else null.
@@ -124,9 +128,24 @@ function hostPath(p, cwd) {
 }
 
 // Turns file paths in rendered HTML (text and scheme-less <a href>s) into links the webview opens via `open`.
-function linkPaths(html, cwd) {
+// A path with no root and no leading ./ or ../ ("README.md", "src/util.js") is partial: it may name any file with that tail.
+const isPartial = p => !/^(?:[A-Za-z]:|[\\/~]|\.{1,2}[\\/])/.test(p);
+const samePath = process.platform === 'win32' ? s => s.replace(/\\/g, '/').toLowerCase() : s => s.replace(/\\/g, '/');
+
+// `recent` = host paths of files the chat worked on, most recent first. A partial path matches the first of them that ends with it;
+// otherwise (and for explicit paths) it resolves against the cwd as before.
+async function linkPaths(html, cwd, recent = []) {
+  if (process.platform === 'win32' && cfg().get('useWsl')) await wslReady();
+  const memo = new Map(); // the same path often appears several times in one message
+  const resolve = p => {
+    if (!memo.has(p)) {
+      const tail = '/' + samePath(p);
+      memo.set(p, (isPartial(p) && recent.find(f => samePath(f).endsWith(tail))) || hostPath(p, cwd));
+    }
+    return memo.get(p);
+  };
   const attrs = (p, l1, c1, l2, c2) => {
-    const file = hostPath(p, cwd);
+    const file = resolve(p);
     return file && `data-file="${esc(file)}" data-line="${l1 || l2 || ''}" data-col="${c1 || c2 || ''}" title="${esc(file)}"`;
   };
   let inLink = false;
@@ -569,7 +588,25 @@ class ChatSession {
   }
   // Status line, right: everything that isn't agent activity (setting changes, warnings, wrapper errors).
   note(text) { this.post({ type: 'note', text }); }
-  async html(md, role) { return linkPaths(await render(md, role), this.chat.cwd); }
+  async html(md, role, links = true) {
+    const html = await render(md, role);
+    return links ? linkPaths(html, this.chat.cwd, this.touchedFiles()) : html;
+  }
+
+  // Files this chat's tool calls (Read/Edit/Write/...) worked on, as existing host paths, most recent first. A bare or partial path
+  // in the text (e.g. "README.md") is matched against these before falling back to the cwd, since the agent usually means a file
+  // it just touched. The `file` is stored on the tool message, so this also works for chats loaded from disk.
+  touchedFiles() {
+    const cache = this.fileCache ??= new Map(), seen = new Set(), out = []; // cache: as written -> host path or null (looked up once)
+    for (let i = this.chat.messages.length - 1; i >= 0; i--) {
+      const f = this.chat.messages[i].file;
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      if (!cache.has(f)) cache.set(f, hostPath(f, this.chat.cwd));
+      if (cache.get(f)) out.push(cache.get(f));
+    }
+    return out;
+  }
 
   async onMessage(m) {
     switch (m.type) {
@@ -675,18 +712,22 @@ class ChatSession {
     return m.role === 'user' || m.role === 'tool' || (m.role === 'assistant' && (!prev?.ts || m.ts - prev.ts > 1000)) ? m.ts : 0;
   }
 
-  async upsert(idx) {
+  async upsert(idx, streaming = false) {
     const m = this.chat.messages[idx];
     if (!m) return;
     const seq = (this.renderSeq.get(idx) || 0) + 1;
     this.renderSeq.set(idx, seq);
-    const html = await this.html(m.md, m.role);
+    const html = await this.html(m.md, m.role, !streaming);
     if (this.renderSeq.get(idx) === seq) this.post({ type: 'upsert', idx, role: m.role, rewound: m.rewound, html, ts: this.stamp(idx) });
   }
 
+  // While text streams only the markdown is rendered; file links are added by the final render (cheaper: no path lookups per tick).
   scheduleUpsert(idx) {
     if (this.renderTimers.has(idx)) return;
-    this.renderTimers.set(idx, setTimeout(() => { this.renderTimers.delete(idx); this.upsert(idx); }, 120));
+    this.renderTimers.set(idx, setTimeout(() => {
+      this.renderTimers.delete(idx);
+      if (this.streamIdx === idx) this.upsert(idx, true); // after the final render a late tick must not replace it with an unlinked one
+    }, 120));
   }
 
   setBusy(b) {
@@ -1029,7 +1070,8 @@ class ChatSession {
         } else this.push({ role: 'assistant', md: b.text });
       } else if (b.type === 'tool_use') {
         const started = Date.now();
-        this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started) }), block: b, started });
+        const file = b.input?.file_path || b.input?.notebook_path; // remembered for link resolution, see touchedFiles()
+        this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started), ...(file && { file }) }), block: b, started });
         this.running.set(b.id, toolLabel(b));
       }
     }
@@ -1139,6 +1181,7 @@ class ChatSession {
     this.agent(interrupted ? 'Interrupted' : [failed ? `Error (${ev.subtype || 'error'})` : 'Done',
       `${((ev.duration_ms || 0) / 1000).toFixed(1)}s`, `${ev.num_turns ?? '?'} turns`, this.bg.length && this.bgText()].filter(Boolean).join(' | '));
     this.running.clear();
+    if (this.streamIdx != null) this.upsert(this.streamIdx); // a stream cut off before the final message: render it once more, with links
     this.streamIdx = null;
     this.setBusy(false);
     saveChat(this.chat);
