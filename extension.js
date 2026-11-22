@@ -1285,7 +1285,9 @@ class ChatSession {
 
   bgText() {
     const n = this.bg.length;
-    return `${n} background task${n > 1 ? 's' : ''} running (${this.bg.map(t => t.description || t.task_type).join(', ')}) - Claude continues when ${n > 1 ? 'they finish' : 'it finishes'}`;
+    // The fixed sentence comes first so it stays visible on the one-line status; the (possibly very long) task commands follow, shortened in the middle. Click the line to see everything.
+    const mid = (s, max = 80) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length <= max ? s : s.slice(0, Math.ceil(max / 2) - 2) + ' ... ' + s.slice(-Math.floor(max / 2) + 2); };
+    return `${n} background task${n > 1 ? 's' : ''} running, Claude continues when ${n > 1 ? 'they finish' : 'it finishes'}: ${this.bg.map(t => mid(t.description || t.task_type)).join(' | ')}`;
   }
 
   onToolResults(msg) {

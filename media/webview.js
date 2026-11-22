@@ -126,6 +126,8 @@ function showAgent() {
   $('stat').textContent = $('stat').title = agentMsg.text + (busy ? ' | ' + elapsed(Date.now() - agentMsg.since) : '');
 }
 setInterval(() => { if (busy) showAgent(); }, 1000);
+// Click the status line to expand it to the full text (up to 5 lines, then it scrolls); click again to collapse. Selecting text does not toggle.
+$('status').addEventListener('click', () => { if (!String(getSelection())) $('status').classList.toggle('open'); });
 const setNote = text => { $('note').textContent = $('note').title = text; };
 const divider = () => { const d = document.createElement('span'); d.className = 'div'; return d; };
 function setCtx(c) {

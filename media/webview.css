@@ -140,7 +140,11 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #slash i { font-style: normal; opacity: .7; margin-left: 8px; }
 #input { flex: none; box-sizing: border-box; resize: none; overflow-y: auto; line-height: 1.4; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); background: transparent; color: var(--vscode-input-foreground); border: 0; outline: 0; padding: 6px; }
 /* status line: agent activity on the left, other notes right-aligned on the same line */
-#status { margin-top: 4px; font-size: 11px; opacity: .7; display: flex; gap: 16px; }
+#status { margin-top: 6px; font-size: 12px; height: 22px; line-height: 22px; opacity: .7; display: flex; gap: 16px; }
 #stat, #note { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #stat { flex: 1 1 auto; }
 #note { flex: 0 1 auto; margin-left: auto; text-align: right; }
+/* click toggles .open: the full text, wrapped, scrollable after 5 lines (5 x 22px) */
+#status { cursor: pointer; }
+#status.open { height: auto; align-items: flex-start; }
+#status.open #stat, #status.open #note { white-space: normal; overflow-wrap: anywhere; overflow-y: auto; max-height: 110px; text-overflow: clip; }
