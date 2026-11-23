@@ -120,12 +120,15 @@ const isBtw = () => input.value.trim().startsWith('/btw ');
 const syncSend = () => { $('send').disabled = busy && !isBtw(); };
 function setBusy(b) { busy = b; $('stop').disabled = !b; syncSend(); showAgent(); slashUpdate(); }
 // Status line: the agent's current activity (left; plus how long it has been at it while busy) and other notes (right).
-let agentMsg = { text: 'Ready', since: Date.now() };
+let agentMsg = { text: 'Ready', time: '', since: Date.now() };
 const elapsed = ms => { const s = Math.floor(ms / 1000); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's'; };
+// The timer has its own element, so the per-second tick never touches the agent text (selection, tooltip).
 function showAgent() {
-  $('stat').textContent = $('stat').title = agentMsg.text + (busy ? ' | ' + elapsed(Date.now() - agentMsg.since) : '');
+  $('stat').textContent = $('stat').title = agentMsg.text;
+  showTimer();
 }
-setInterval(() => { if (busy) showAgent(); }, 1000);
+function showTimer() { $('timer').textContent = busy ? elapsed(Date.now() - agentMsg.since) : agentMsg.time; }
+setInterval(showTimer, 1000);
 // Click the status line to expand it to the full text (up to 5 lines, then it scrolls); click again to collapse. Selecting text does not toggle.
 $('status').addEventListener('click', () => { if (!String(getSelection())) $('status').classList.toggle('open'); });
 const setNote = text => { $('note').textContent = $('note').title = text; };
@@ -195,7 +198,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'prefill': input.value = m.text; autoResize(); syncSend(); input.focus(); break;
     case 'ctx': setCtx(m); break;
     case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; cacheTtl = m.ttl; showCache(); break;
-    case 'agent': agentMsg = { text: m.text, since: Date.now() - m.age }; showAgent(); break;
+    case 'agent': agentMsg = { text: m.text, time: m.time, since: Date.now() - m.age }; showAgent(); break;
     case 'note': setNote(m.text); break;
     case 'rate': setRate(m); break;
     case 'setting': if (m.key === 'model') setModel(m.value); else $(m.key).value = m.value; break;

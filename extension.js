@@ -706,12 +706,13 @@ class ChatSession {
   }
 
   post(m) { if (!this.disposed) this.panel.webview.postMessage(m); }
-  // Status line, left: what the agent is doing (the webview adds a running timer while busy). Nothing else goes there.
-  agent(text) { this.agentState = { text, since: Date.now() }; this.postAgent(); }
+  // Status line, left: what the agent is doing. Nothing else goes there. The timer on the right runs while busy;
+  // `time` is the final duration it keeps showing once the turn is over.
+  agent(text, time = '') { this.agentState = { text, time, since: Date.now() }; this.postAgent(); }
   // Sends the age, not the timestamp: the webview's clock can differ from the host's, which showed negative times.
   postAgent() {
-    const { text, since } = this.agentState || { text: 'Ready', since: Date.now() };
-    this.post({ type: 'agent', text, age: Date.now() - since });
+    const { text, time, since } = this.agentState || { text: 'Ready', time: '', since: Date.now() };
+    this.post({ type: 'agent', text, time, age: Date.now() - since });
   }
   // Status line, right: everything that isn't agent activity (setting changes, warnings, wrapper errors).
   note(text) { this.post({ type: 'note', text }); }
@@ -1314,7 +1315,8 @@ class ChatSession {
     }
     this.clearAsks();
     this.agent(interrupted ? 'Interrupted' : [failed ? `Error (${ev.subtype || 'error'})` : 'Done',
-      `${((ev.duration_ms || 0) / 1000).toFixed(1)}s`, `${ev.num_turns ?? '?'} turns`, this.bg.length && this.bgText()].filter(Boolean).join(' | '));
+      `${ev.num_turns ?? '?'} turns`, this.bg.length && this.bgText()].filter(Boolean).join(' | '),
+      interrupted ? '' : `${((ev.duration_ms || 0) / 1000).toFixed(1)}s`);
     this.running.clear();
     if (this.streamIdx != null) this.upsert(this.streamIdx); // a stream cut off before the final message: render it once more, with links
     this.streamIdx = null;

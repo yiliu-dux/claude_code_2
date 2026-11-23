@@ -146,6 +146,8 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 #stat, #note { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #stat { flex: 1 1 auto; }
 #note { flex: 0 1 auto; margin-left: auto; text-align: right; }
+#timer { flex: none; font-variant-numeric: tabular-nums; }
+#timer:empty { display: none; }
 /* click toggles .open: the full text, wrapped, scrollable after 5 lines (5 x 22px) */
 #status { cursor: pointer; }
 #status.open { height: auto; align-items: flex-start; }
