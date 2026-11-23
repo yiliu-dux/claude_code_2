@@ -478,7 +478,12 @@ function normalizeChats() {
   for (const s of ChatSession.sessions.values()) {
     const m = normalizeModel(s.chat.settings.model), renamed = m.ok && m.value !== s.chat.settings.model;
     if (m.ok === false) s.note(`Warning: model "${s.chat.settings.model}" isn't in the model list`);
-    if (renamed) s.chat.settings.model = m.value;
+    if (renamed) { // only the spelling changes: keep what the process and its cache are recorded under in step
+      const old = s.chat.settings.model;
+      s.chat.settings.model = m.value;
+      if (s.chat.applied.model === old) s.chat.applied.model = m.value;
+      const c = s.chat.caches; if (c?.[old]) { c[m.value] = c[old]; delete c[old]; }
+    }
     const effortFix = s.checkEffort();
     if (effortFix) s.note(effortFix);
     if (renamed || effortFix) saveChat(s.chat);
@@ -524,12 +529,19 @@ function fetchModels() {
 const CHOICES = {
   effort: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
   thinking: ['default', 'off', '4000', '16000', '32000', '64000'],
-  permissionMode: ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan', 'bypassPermissions'],
+  permissionMode: ['auto', 'acceptEdits', 'dontAsk', 'plan', 'bypassPermissions'],
 };
 const LABELS = { '': 'default', 4000: '4k', 16000: '16k', 32000: '32k', 64000: '64k', bypassPermissions: 'bypass' };
 const label = v => LABELS[v] ?? v;
 const OPTIONS = Object.fromEntries(Object.entries(CHOICES).map(([k, vs]) => [k, vs.map(v => [v, label(v)])]));
-const SETTING_NAMES = { model: 'Model', effort: 'Effort', thinking: 'Thinking', permissionMode: 'Permissions' };
+// The per-chat settings that change on the running process: name for notes, and the control request that applies a value
+// (start() passes the same values as flags/env). The CLI uses a change from the next API request on, never the one in flight.
+const SETTINGS = {
+  model: { name: 'Model', req: v => ({ subtype: 'set_model', model: v || undefined }) },
+  effort: { name: 'Effort', req: v => ({ subtype: 'apply_flag_settings', settings: { effortLevel: v || null } }) },
+  thinking: { name: 'Thinking', req: v => ({ subtype: 'set_max_thinking_tokens', max_thinking_tokens: v === 'off' ? 0 : /^\d+$/.test(v) ? Number(v) : null }) },
+  permissionMode: { name: 'Permissions', req: v => ({ subtype: 'set_permission_mode', mode: v }) },
+};
 
 // Returns sanitized defaults plus a list of problems (invalid values fall back to the CLI default).
 function checkDefaults() {
@@ -679,7 +691,10 @@ class ChatSession {
     this.panel = panel;
     panel.iconPath = vscode.Uri.file(path.join(__dirname, 'icon.png'));
     this.proc = null;
-    chat.applied ??= { ...chat.settings, deepseek: deepseekOn() }; // what the claude process was last started with (settings may be ahead of it)
+    chat.applied ??= { ...chat.settings, deepseek: deepseekOn() }; // what the claude process has: its start values, then each change the CLI confirmed
+    if (!CHOICES.permissionMode.includes(chat.settings.permissionMode)) chat.settings.permissionMode = chat.applied.permissionMode = CHOICES.permissionMode[0]; // e.g. the removed 'manual'
+    if (chat.cache) { chat.caches = { [chat.cache.model ?? chat.settings.model ?? '']: { ttl: chat.cache.ttl, until: chat.cache.until } }; delete chat.cache; } // chats saved with a single cache
+    this.liveReqs = new Map(); // request_id -> { key, value } of setting changes sent to the running process, awaiting the CLI's answer
     this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started
     this.appliedDsRev = null; // DeepSeek connection settings in force when the process started (see syncPending)
     this.busy = false;
@@ -797,23 +812,38 @@ class ChatSession {
   applySetting(key, value) {
     if (this.chat.settings[key] === value) return;
     this.chat.settings[key] = value;
+    this.live(key);
     const effortFix = key === 'model' ? this.checkEffort() : '';
     saveChat(this.chat);
-    // Model/effort/etc are CLI flags: nothing happens now. The next send restarts the process (it resumes the same
-    // session) if the settings differ from what it was started with. Notes compare against that, not the previous dropdown value.
-    const applied = this.chat.applied[key] ?? '';
-    // The permission mode can change on the live process; `applied` follows once the CLI confirms (see handle()).
-    const live = key === 'permissionMode' && this.proc && value;
-    this.note(value === applied && !effortFix ? '' : `${SETTING_NAMES[key]}: ${label(applied)} -> ${label(value)} (${live ? 'applying now' : this.proc ? 'restarts on next send' : 'applies to next message'})${effortFix ? ' | ' + effortFix : ''}`);
-    if (live) this.proc.stdin.write(JSON.stringify({ type: 'control_request', request_id: `mode_${value}`, request: { subtype: 'set_permission_mode', mode: value } }) + '\n');
-    this.syncPending();
+    this.note(effortFix || (this.proc && this.busy ? `${SETTINGS[key].name}: applies from the next request` : ''));
+    if (key === 'model') this.postCache();
   }
 
-  // Settings that differ from what the running process was started with; the Send button shows "Send + Restart" for them.
+  // Sends a changed setting to the running process; chat.applied follows when the CLI confirms (see onLiveReply).
+  // Without a process nothing is needed: start() passes the current settings.
+  live(key) {
+    if (!this.proc) return;
+    const value = this.chat.settings[key] ?? '', id = `set_${crypto.randomUUID()}`;
+    this.liveReqs.set(id, { key, value });
+    this.proc.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request: SETTINGS[key].req(value) }) + '\n');
+  }
+
+  // No fallback: a refused change is reported and the dropdown goes back to what the process really has.
+  onLiveReply(id, error) {
+    const { key, value } = this.liveReqs.get(id), s = this.chat.settings, a = this.chat.applied;
+    this.liveReqs.delete(id);
+    if (!error) a[key] = value;
+    else {
+      this.note(`Warning: ${SETTINGS[key].name} not applied: ${error}`);
+      if ((s[key] ?? '') === value) { s[key] = a[key] ?? ''; this.post({ type: 'setting', key, value: s[key] }); }
+    }
+    saveChat(this.chat);
+    if (key === 'model') this.postCache();
+  }
+
+  // Changes that need a new process (model, effort, thinking and permissions are applied live); the Send button shows "Send + Restart" for them.
   syncPending() {
-    const { settings: s, applied: a } = this.chat;
-    const changes = Object.keys(SETTING_NAMES).filter(k => (s[k] ?? '') !== (a[k] ?? ''))
-      .map(k => `${SETTING_NAMES[k]}: ${label(a[k] ?? '')} -> ${label(s[k] ?? '')}`);
+    const a = this.chat.applied, changes = [];
     // toggling the global Claude/DeepSeek switch also needs a restart (different endpoint and model list)
     if (!!a.deepseek !== deepseekOn()) changes.push(`Provider: ${a.deepseek ? 'DeepSeek' : 'Claude'} -> ${deepseekOn() ? 'DeepSeek' : 'Claude'}`);
     if (deepseekOn() && this.appliedDsRev !== null && this.appliedDsRev !== dsEnvRev) changes.push('DeepSeek settings changed');
@@ -828,6 +858,7 @@ class ChatSession {
     if (!effort || !info || supportsEffort(info, effort)) return '';
     this.chat.settings.effort = '';
     this.post({ type: 'setting', key: 'effort', value: '' });
+    this.live('effort');
     return `${info.displayName} doesn't support effort ${effort} - reset to default`;
   }
 
@@ -890,7 +921,7 @@ class ChatSession {
     if (slash?.[1] === 'fork') return this.fork();
     if (slash?.[1] === 'rewind') return this.rewind();
     if (!text || this.busy) return;
-    if (this.proc && this.syncPending()) this.kill(); // settings changed: restart (kills background tasks too); start() resumes the session
+    if (this.proc && this.syncPending()) this.kill(); // provider / env settings changed: restart (kills background tasks too); start() resumes the session
     if (this.chat.title === 'New chat') this.setTitle(text); // placeholder until autoName() replaces it
     // uuid = the CLI's file-checkpoint key for this turn (used by /rewind to restore files).
     const uuid = crypto.randomUUID();
@@ -1072,6 +1103,7 @@ class ChatSession {
       if (this.proc !== p) return; // intentional kill
       this.proc = null;
       this.bg = [];
+      this.liveReqs.clear();
       this.clearAsks();
       this.syncPending();
       if (this.busy) {
@@ -1089,6 +1121,7 @@ class ChatSession {
     clearTimeout(this.idleTimer); this.idleTimer = null; this.idleCompacting = false;
     this.bg = [];
     this.running.clear();
+    this.liveReqs.clear();
     this.clearAsks();
     if (p) try { p.kill(); } catch { /* already gone */ }
     this.syncPending();
@@ -1129,7 +1162,7 @@ class ChatSession {
           const m = ev.compact_metadata || {};
           const pre = Number(m.pre_tokens) > 0 ? ` (was ${Math.round(m.pre_tokens / 1000)}k tokens)` : '';
           this.push({ role: 'info', md: `> Context compacted${this.idleCompacting ? ' while idle, before the prompt cache expired' : m.trigger === 'auto' ? ' automatically' : m.trigger === 'manual' ? ' (manual)' : ''}${pre}` });
-          this.chat.cache = { ...this.chat.cache, until: 0 }; // the old prefix is gone: cold until the next response
+          for (const c of Object.values(this.chat.caches || {})) c.until = 0; // the old prefix is gone (for every model): cold until the next response
           this.postCache();
         }
         else if (ev.subtype === 'api_retry') {
@@ -1151,10 +1184,9 @@ class ChatSession {
         break;
       }
       case 'control_response': {
-        const { request_id: id, subtype, error } = ev.response || {}, mode = id?.startsWith('mode_') && id.slice(5);
+        const { request_id: id, subtype, error } = ev.response || {};
         if (id === 'ctx') this.onContextUsage(ev.response.response);
-        else if (mode && subtype === 'success') { this.chat.applied.permissionMode = mode; this.note(''); this.syncPending(); saveChat(this.chat); }
-        else if (mode) { this.note(`Warning: ${error} - applies on restart`); this.syncPending(); }
+        else if (this.liveReqs.has(id)) this.onLiveReply(id, subtype === 'success' ? '' : error || 'refused');
         break;
       }
       case 'control_request':
@@ -1175,7 +1207,7 @@ class ChatSession {
 
   onStream(e) {
     switch (e.type) {
-      case 'message_start': this.reqAt ??= Date.now(); this.setUsage(e.message.usage); break; // turns the CLI starts itself have no earlier mark
+      case 'message_start': this.reqAt ??= Date.now(); this.reqModel = this.chat.applied.model ?? ''; this.setUsage(e.message.usage); break; // turns the CLI starts itself have no earlier mark
       case 'message_delta': this.setUsage(e.usage); break;
       case 'content_block_start': {
         const b = e.content_block;
@@ -1222,25 +1254,26 @@ class ChatSession {
     this.reqAt = undefined;
     if (!u || !(u.cache_read_input_tokens || u.cache_creation_input_tokens)) return;
     const w = u.cache_creation || {};
-    const ttl = w.ephemeral_1h_input_tokens ? 3600e3 : w.ephemeral_5m_input_tokens ? 300e3 : this.chat.cache?.ttl;
+    const model = this.reqModel ?? this.chat.applied.model ?? '', caches = this.chat.caches ??= {}; // a prompt cache belongs to the one model that wrote it
+    const ttl = w.ephemeral_1h_input_tokens ? 3600e3 : w.ephemeral_5m_input_tokens ? 300e3 : caches[model]?.ttl;
     if (!ttl) return;
-    this.chat.cache = { ttl, until: sent + ttl };
+    caches[model] = { ttl, until: sent + ttl };
     this.postCache();
-    this.armIdleCompact(sent, ttl);
+    this.armIdleCompact(model, sent, ttl);
   }
 
   // Idle compaction, same rule as the CLI's own (which only arms for attended entrypoints): shortly before a 1h cache goes cold,
   // compact a big context while the cache still makes the summary request cheap. Fires at 0.9 x TTL after the last request was sent.
-  armIdleCompact(sent, ttl) {
+  armIdleCompact(model, sent, ttl) {
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
     if (ttl !== 3600e3 || !this.proc || !cfg().get('idleCompact')) return;
     const at = sent + 0.9 * ttl;
     const until = sent + ttl;
-    this.idleTimer = setTimeout(() => this.idleCompact(at, until), Math.max(0, at - Date.now()));
+    this.idleTimer = setTimeout(() => this.idleCompact(model, at, until), Math.max(0, at - Date.now()));
   }
 
-  idleCompact(at, until) {
+  idleCompact(model, at, until) {
     this.idleTimer = null;
     const late = Date.now() - at, used = this.chat.context?.used || 0, min = Math.max(100000, Number(cfg().get('idleCompactMinTokens')) || 200000);
     const hot = w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95;
@@ -1249,7 +1282,8 @@ class ChatSession {
     const skip = !this.proc || this.disposed || !cfg().get('idleCompact') ? 'off'
       : late > 60_000 ? `timer fired ${Math.round(late / 60000)} min late (computer asleep?), cache probably cold`
       : this.busy || this.asks.size || this.restoring ? 'busy'
-      : this.chat.cache?.until !== until ? 'busy' // a newer request renewed the cache
+      : model !== (this.chat.applied.model ?? '') ? 'model changed, the cache belongs to the old model (compacting on the new one is a full-price request)'
+      : this.chat.caches?.[model]?.until !== until ? 'busy' // a newer request renewed the cache
       : used < min ? 'small'
       : hot(lastUsage?.five_hour) || hot(lastUsage?.seven_day) ? 'near the plan limit'
       : null;
@@ -1264,10 +1298,12 @@ class ChatSession {
     this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: '/compact' } }) + '\n');
   }
 
-  // msLeft is a duration (the webview clock can differ); null = unknown.
+  // Durations (the webview clock can differ), null = unknown: the selected model's cache, and the longest-lived cache of any other
+  // model (the webview warns that switching to a model without a warm cache gives up that one).
   postCache() {
-    const c = this.chat.cache;
-    this.post({ type: 'cache', msLeft: c ? c.until - Date.now() : null, ttl: c?.ttl || null });
+    const now = Date.now(), sel = this.chat.settings.model || '', all = Object.entries(this.chat.caches || {});
+    const c = this.chat.caches?.[sel], other = Math.max(0, ...all.filter(([m]) => m !== sel).map(([, o]) => o.until - now));
+    this.post({ type: 'cache', msLeft: c ? c.until - now : null, ttl: c?.ttl || null, otherLeft: other || null });
   }
 
   // Status for the tools still waiting for a result; none left = Claude is on the next request.

@@ -143,14 +143,27 @@ function setCtx(c) {
   $('ctxwrap').title = (c.model || '') + ' - ' + c.used.toLocaleString() + ' tokens';
 }
 // Prompt cache countdown: the host sends the time left (null = unknown), the page counts down on its own clock.
-let cacheEnd = null, cacheTtl = null;
+// The selected model's cache (cacheEnd), and the end of the longest-lived cache of any other model (otherEnd): without a warm cache of
+// its own, the next request on the selected model starts from scratch although another model's cache is still warm.
+let cacheEnd = null, cacheTtl = null, otherEnd = null;
 function showCache() {
   const left = cacheEnd === null ? null : cacheEnd - Date.now();
+  const reset = !(left > 0) && otherEnd > Date.now();
   const name = document.createElement('span'); name.className = 'name';
-  name.textContent = 'cache ' + (left === null ? 'unknown' : left > 0 ? 'warm' : 'cold');
+  name.textContent = 'cache ' + (left === null && !reset ? 'unknown' : left > 0 ? 'warm' : 'cold');
   const ttl = cacheTtl ? (cacheTtl >= 3600e3 ? cacheTtl / 3600e3 + 'h' : Math.round(cacheTtl / 60e3) + 'm') : '';
-  const grey = [left > 0 ? Math.ceil(left / 60000) + 'm' : '', ttl].filter(Boolean).join(' / ');
+  const grey = reset ? 'model changed' : [left > 0 ? Math.ceil(left / 60000) + 'm' : '', ttl].filter(Boolean).join(' / ');
   $('cache').replaceChildren(name, grey ? ' (' + grey + ')' : '');
+  showSend(reset);
+}
+// Send button: "Send + Restart" when a new process is needed (provider / env changes), "(cache reset)" is added when the model change resets the cache.
+let pendRestart = false, pendChanges = [];
+function showSend(reset) {
+  const b = $('send'), tips = [];
+  if (pendRestart) tips.push('Restarts the claude process (resumes this session) to apply:\n' + pendChanges.join('\n'));
+  if (reset) tips.push('The prompt cache belongs to the previous model: the next request is billed at full price (cache reset).');
+  b.textContent = pendRestart ? (reset ? 'Send + Restart (cache reset)' : 'Send + Restart') : reset ? 'Send (cache reset)' : 'Send';
+  b.title = tips.join('\n\n');
 }
 setInterval(showCache, 5000);
 // Usage text with the "NN%" parts highlighted (odd split() items are the captured percentages).
@@ -189,15 +202,12 @@ window.addEventListener('message', ({ data: m }) => {
       break;
     case 'upsert': upsert(m); break;
     case 'busy': setBusy(m.busy); break;
-    case 'pending': // settings changed since the process started: the next send restarts it
-      $('send').textContent = m.restart ? 'Send + Restart' : 'Send';
-      $('send').title = m.restart ? 'Restarts the claude process (resumes this session) to apply:\n' + m.changes.join('\n') : m.changes.length ? 'Pending:\n' + m.changes.join('\n') : '';
-      break;
+    case 'pending': pendRestart = m.restart; pendChanges = m.changes; showCache(); break; // provider / env changes: the next send restarts the process
     case 'ask': addAsk(m); break;
     case 'askGone': $('ask_' + m.id)?.remove(); break;
     case 'prefill': input.value = m.text; autoResize(); syncSend(); input.focus(); break;
     case 'ctx': setCtx(m); break;
-    case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; cacheTtl = m.ttl; showCache(); break;
+    case 'cache': cacheEnd = m.msLeft === null ? null : Date.now() + m.msLeft; cacheTtl = m.ttl; otherEnd = m.otherLeft === null ? null : Date.now() + m.otherLeft; showCache(); break;
     case 'agent': agentMsg = { text: m.text, time: m.time, since: Date.now() - m.age }; showAgent(); break;
     case 'note': setNote(m.text); break;
     case 'rate': setRate(m); break;
