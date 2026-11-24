@@ -2,7 +2,7 @@
 /* --col = width of the centered column shared by the log and the bottom panel, so their edges line up; --inner = the content width inside the bottom panel */
 /* the find colors are fixed on purpose: a theme's find/chart colors read as muted tan or brown in many themes */
 html, body { height: 100%; }
-body { --col: 980px; --inner: calc(var(--col) - 24px); --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; padding: 0; margin: 0; overflow: hidden; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); background: transparent; }
+body { --col: 720px; --log-col: 1280px; --inner: calc(var(--col) - 24px); --find-all: #ffff00ff; --find-cur: #ff9632ff; --find-fg: #000; padding: 0; margin: 0; overflow: hidden; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); background: transparent; }
 html { background: transparent; }
 a { color: var(--vscode-textLink-foreground); cursor: pointer; }
 select, textarea, button, pre, code, details, .msg.btw { border-radius: 5px; }
@@ -56,7 +56,7 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 /* log */
 /* the scroller fills the whole page and the bars float over it (padding = measured bar heights, set in webview.js), so nothing - not even the timestamps in the side margin - is clipped at the bars' edges */
 #scroller { outline: none; position: absolute; inset: 0; padding-top: var(--top-h, 40px); padding-bottom: var(--bot-h, 160px); box-sizing: border-box; overflow-y: auto; scrollbar-gutter: stable both-edges; /* equal gutter left and right, so the log centers on the full width like the bars */ }
-#log { box-sizing: border-box; max-width: var(--col); margin: 0 auto; padding: 8px 12px 16px; }
+#log { box-sizing: border-box; max-width: var(--log-col); margin: 0 auto; padding: 8px 12px 16px; }
 /* spacing close to VS Code's markdown preview */
 .msg { position: relative; margin: 10px 0; line-height: 1.7; overflow-wrap: anywhere; }
 /* elapsed-time label, inline at the start of the message (own line when the message does not start with a paragraph) */
