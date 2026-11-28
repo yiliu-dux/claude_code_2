@@ -114,9 +114,9 @@ log.addEventListener('click', e => {
   const msg = b && b.closest('.msg');
   if (msg) vscode.postMessage({ type: 'diff', idx: +msg.id.slice(1) });
 });
-// During a turn, Send stays usable only for /btw (which runs alongside it).
+// During a turn, Send stays usable only for /btw (which runs alongside it) and /autowork off.
 let busy = false;
-const isBtw = () => input.value.trim().startsWith('/btw ');
+const isBtw = () => /^\/(btw |autowork off$)/i.test(input.value.trim());
 const syncSend = () => { $('send').disabled = busy && !isBtw(); };
 function setBusy(b) { busy = b; $('stop').disabled = !b; syncSend(); showAgent(); slashUpdate(); }
 // Status line: the agent's current activity (left; plus how long it has been at it while busy) and other notes (right).
@@ -333,6 +333,7 @@ const WRAPPER = [
   { name: 'fork', description: 'Fork a new chat from this conversation' },
   { name: 'rewind', description: 'Rewind the conversation and file edits to an earlier message' },
   { name: 'rename', argumentHint: '<name>', description: 'Rename this chat' },
+  { name: 'autowork', argumentHint: '[25%] <task>', description: 'Work on a task, compacting and continuing by itself (/autowork off to stop)', busyOk: true },
 ];
 let cliCmds = [], shown = [], sel = 0;
 const slash = $('slash');
