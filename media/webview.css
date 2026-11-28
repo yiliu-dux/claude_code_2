@@ -61,6 +61,7 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 .msg { position: relative; margin: 10px 0; line-height: 1.7; overflow-wrap: anywhere; }
 /* elapsed-time label, inline at the start of the message (own line when the message does not start with a paragraph) */
 .msg .ts { margin-right: 8px; font-size: 12px; white-space: nowrap; opacity: .7; }
+.ts .tsu { float: right; }
 .ts.userts { margin: 10px 0 -6px; font-size: 12px; opacity: .7; }
 .msg .ts.blk { display: block; margin: 0 0 2px; }
 .msg.user { background: var(--vscode-textBlockQuote-background); border-left: 3px solid var(--vscode-textLink-foreground); padding: 8px 12px; border-radius: 5px; }

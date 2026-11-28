@@ -760,7 +760,7 @@ class ChatSession {
   async onMessage(m) {
     switch (m.type) {
       case 'ready': {
-        const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx) })));
+        const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx })));
         this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, deepseek: deepseekOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
         this.postAgent();
         this.syncPending();
@@ -870,10 +870,13 @@ class ChatSession {
 
   push(msg) {
     msg.ts = Date.now();
+    msg.ctx = this.ctxNow(); // context size when the message appeared, shown next to its age
     const idx = this.chat.messages.push(msg) - 1;
     this.upsert(idx);
     return idx;
   }
+
+  ctxNow() { const c = this.chat.context; return c?.window ? { used: c.used, window: c.window } : undefined; }
 
   // Time to show beside a message: always for user and tool messages, for agent messages only after a silence (or at the chat start).
   stamp(idx) {
@@ -888,7 +891,7 @@ class ChatSession {
     const seq = (this.renderSeq.get(idx) || 0) + 1;
     this.renderSeq.set(idx, seq);
     const html = await this.html(m.md, m.role, !streaming);
-    if (this.renderSeq.get(idx) === seq) this.post({ type: 'upsert', idx, role: m.role, rewound: m.rewound, html, ts: this.stamp(idx) });
+    if (this.renderSeq.get(idx) === seq) this.post({ type: 'upsert', idx, role: m.role, rewound: m.rewound, html, ts: this.stamp(idx), ctx: m.ctx });
   }
 
   // While text streams only the markdown is rendered; file links are added by the final render (cheaper: no path lookups per tick).
@@ -1245,6 +1248,7 @@ class ChatSession {
       if (b.type === 'text') {
         if (this.streamIdx != null) {
           this.chat.messages[this.streamIdx].md = b.text;
+          this.chat.messages[this.streamIdx].ctx = this.ctxNow(); // includes this response now
           this.upsert(this.streamIdx);
           this.streamIdx = null;
         } else this.push({ role: 'assistant', md: b.text });

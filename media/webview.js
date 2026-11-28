@@ -60,7 +60,17 @@ function ago(ts) {
   const d = Math.floor(min / 1440), h = Math.floor(min % 1440 / 60), mm = min % 60;
   return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + mm + 'm ago';
 }
-setInterval(() => { for (const t of document.querySelectorAll('.ts[data-ts]')) t.textContent = ago(+t.dataset.ts); }, 30000);
+// "9m ago | 9% (86.0k / 1.00M)": age plus the context size when the message appeared (data-used / data-win, absent for old chats)
+// The usage sits in its own span floated to the right edge of the column (.tsu in webview.css).
+function tsFill(t) {
+  t.textContent = ago(+t.dataset.ts);
+  if (!t.dataset.win) return;
+  const u = document.createElement('span');
+  u.className = 'tsu';
+  u.textContent = `${Math.round(100 * t.dataset.used / t.dataset.win)}% (${fmt(+t.dataset.used)} / ${fmt(+t.dataset.win)})`;
+  t.prepend(u); // before the text: a float placed after it would drop to the next line when the text fills the row
+}
+setInterval(() => { for (const t of document.querySelectorAll('.ts[data-ts]')) tsFill(t); }, 30000);
 
 function upsert(m) {
   let el = $('m' + m.idx);
@@ -77,7 +87,8 @@ function upsert(m) {
     const t = m.role === 'user' ? (row || document.createElement('div')) : document.createElement('span');
     t.className = 'ts';
     t.dataset.ts = m.ts;
-    t.textContent = ago(m.ts);
+    if (m.ctx) { t.dataset.used = m.ctx.used; t.dataset.win = m.ctx.window; }
+    tsFill(t);
     t.title = new Date(m.ts).toLocaleString();
     if (m.role === 'user') { t.id = 't' + m.idx; t.classList.add('userts'); if (!row) el.before(t); }
     else {
