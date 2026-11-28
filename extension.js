@@ -251,7 +251,8 @@ function hostPath(p, cwd) {
     } else if (p.startsWith('~')) p = os.homedir() + p.slice(1);
   }
   const abs = path.resolve(cwd, p);
-  return fs.statSync(abs, { throwIfNoEntry: false })?.isFile() ? abs : null;
+  try { return fs.statSync(abs, { throwIfNoEntry: false })?.isFile() ? abs : null; }
+  catch { return null; } // EACCES (e.g. WindowsApps\py.exe alias), EINVAL, ENAMETOOLONG...: not a link, and must not abort the chat's init
 }
 
 // Turns file paths in rendered HTML (text and scheme-less <a href>s) into links the webview opens via `open`.
@@ -733,7 +734,9 @@ class ChatSession {
   note(text) { this.post({ type: 'note', text }); }
   async html(md, role, links = true) {
     const html = await render(md, role);
-    return links ? linkPaths(html, this.chat.cwd, this.touchedFiles()) : html;
+    if (!links) return html;
+    try { return await linkPaths(html, this.chat.cwd, this.touchedFiles()); }
+    catch { return html; } // link resolution is cosmetic: never let it stop a message (or the whole chat's init) from showing
   }
 
   // Files this chat's tool calls (Read/Edit/Write/...) worked on, as existing host paths, most recent first. A bare or partial path
