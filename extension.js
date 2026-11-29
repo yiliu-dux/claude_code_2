@@ -357,7 +357,9 @@ const providerDefaultModel = () => deepseekOn() ? deepseekDefaultModel() : (cfg(
 
 // ---------- spawning claude (Windows or WSL) with the chat's model settings ----------
 
-const AW_MARKER = '[[compact+continue]]', AW_MAX = 10; // /autowork: the agent's "compact me and continue" signal, and the most rounds without the user
+const AW_MARKER = '[[compact+continue]]'; // autowork: the agent's "compact me and continue" signal
+const awNudges = () => (cfg().get('autoworkNudges') || []).map(Number).filter(n => n > 0 && n < 100).sort((a, b) => a - b); // context % at which the agent is reminded
+const hardLimit = () => { const n = Number(cfg().get('autoCompactPercent')); return n >= 1 && n <= 100 ? Math.round(n) : 0; }; // the CLI's own auto-compact %, 0 = its default
 const STREAM_ARGS =['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
 
 function spawnClaude(chat, args) {
@@ -389,8 +391,7 @@ function spawnClaude(chat, args) {
     forward.push('CLAUDE_CODE_PROMPT_CACHE_TTL');
   }
   // Auto-compact at this % of the context window (only lowers the CLI's own threshold). DeepSeek mode sets its window above.
-  const pct = Number(c.get('autoCompactPercent'));
-  if (pct >= 1 && pct <= 100) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(Math.round(pct));
+  if (hardLimit()) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(hardLimit());
   else delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
   forward.push('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE');
 
@@ -644,6 +645,7 @@ async function checkForUpdate() {
 // ---------- 5h / weekly usage (account-wide, so it lives in the status bar) ----------
 
 let usageItem, globalState, lastUsage;
+const planHot = () => [lastUsage?.five_hour, lastUsage?.seven_day].some(w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95);
 
 function relIn(resetsAt) {
   const m = Math.max(0, Math.round((resetsAt * 1000 - Date.now()) / 60000));
@@ -700,8 +702,12 @@ class ChatSession {
     this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started
     this.appliedDsRev = null; // DeepSeek connection settings in force when the process started (see syncPending)
     this.busy = false;
-    this.autowork = null; // /autowork state { pct, task, runs, last } while the mode is watching
-    this.awCompacting = false;
+    this.awFile = path.join(os.tmpdir(), `claude-lite-ctx-${chat.id}.txt`); // context usage for the agent (autowork on)
+    this.awCompacting = false; // our /compact is running; its result triggers the continue message
+    this.awBriefed = false; // the agent has been told the protocol (reset when autowork is switched off)
+    this.awRuns = 0; // compact + continue rounds since the user's last message
+    this.awNudged = 0; // nudges sent since the last compaction
+    this.awLast = ''; // last text written to awFile
     this.streamIdx = null;
     this.tools = new Map(); // tool_use_id -> { idx, block }
     this.running = new Map(); // tool_use_id -> status label, for tools of the current turn without a result yet
@@ -718,6 +724,7 @@ class ChatSession {
     panel.onDidDispose(() => {
       this.disposed = true; // late async work (/btw answers, file restores) must not save or post anymore
       this.kill();
+      try { fs.unlinkSync(this.awFile); } catch { /* never written */ }
       ChatSession.sessions.delete(chat.id);
       if (ChatSession.active === this) { ChatSession.active = null; statusItem.hide(); }
     });
@@ -761,7 +768,7 @@ class ChatSession {
     switch (m.type) {
       case 'ready': {
         const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx })));
-        this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, deepseek: deepseekOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
+        this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, deepseek: deepseekOn(), autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
         this.postAgent();
         this.syncPending();
         this.postContext();
@@ -783,6 +790,8 @@ class ChatSession {
         break;
       case 'toggleDeepseek': // global setting: onDidChangeConfiguration re-points every chat
         await cfg().update('deepseek.enabled', !deepseekOn(), vscode.ConfigurationTarget.Global); break;
+      case 'toggleAutowork': // global setting: onDidChangeConfiguration updates every chat
+        await cfg().update('autowork', !this.awOn(), vscode.ConfigurationTarget.Global); break;
       case 'settings': vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.claude-lite'); break;
       case 'send': this.send(m.text); break;
       case 'stop': this.stop(); break;
@@ -924,20 +933,21 @@ class ChatSession {
   send(text) {
     text = text.trim();
     // Slash commands the CLI's print mode doesn't support are emulated here.
-    const slash = text.match(/^\/(btw|fork|rewind|rename|autowork)\b\s*([\s\S]*)$/);
-    if (slash?.[1] === 'autowork') return this.autoworkCmd(slash[2].trim());
+    const slash = text.match(/^\/(btw|fork|rewind|rename)\b\s*([\s\S]*)$/);
     if (slash?.[1] === 'rename') return slash[2].trim() ? this.rename(slash[2]) : this.note('Usage: /rename <name>');
     if (slash?.[1] === 'btw') return slash[2] ? this.btw(slash[2]) : this.note('Usage: /btw <question>');
     if (slash?.[1] === 'fork') return this.fork();
     if (slash?.[1] === 'rewind') return this.rewind();
     if (!text || this.busy) return;
-    this.sendUser(text);
+    this.awRuns = 0;
+    this.sendUser(text, this.awOn() && !this.awBriefed ? `${this.awText()}\n\n${text}` : text);
+    this.awBriefed = this.awOn();
   }
 
-  // One user turn. `text` is what the chat shows, `wire` what the CLI gets (differs for /autowork); false = not sent.
-  sendUser(text, wire = text, title = text) {
+  // One user turn. `text` is what the chat shows, `wire` what the CLI gets (differs when autowork adds its protocol); false = not sent.
+  sendUser(text, wire = text) {
     if (this.proc && this.syncPending()) this.kill(); // provider / env settings changed: restart (kills background tasks too); start() resumes the session
-    if (this.chat.title === 'New chat') this.setTitle(title); // placeholder until autoName() replaces it
+    if (this.chat.title === 'New chat') this.setTitle(text); // placeholder until autoName() replaces it
     // uuid = the CLI's file-checkpoint key for this turn (used by /rewind to restore files).
     const uuid = crypto.randomUUID();
     this.push({ role: 'user', md: text, uuid, resumeAt: this.chat.lastUuid || null });
@@ -1122,7 +1132,7 @@ class ChatSession {
       this.liveReqs.clear();
       this.clearAsks();
       this.syncPending();
-      this.stopAutowork('Autowork stopped: claude exited');
+      this.awCompacting = false;
       if (this.busy) {
         this.push({ role: 'info', md: `> **Error:** claude exited (code ${code})\n\n${fence('', errTail.trim() || '(no stderr)')}` });
         this.agent(`Error: claude exited (code ${code})`);
@@ -1136,7 +1146,7 @@ class ChatSession {
     const p = this.proc;
     this.proc = null;
     clearTimeout(this.idleTimer); this.idleTimer = null; this.idleCompacting = false;
-    this.stopAutowork('Autowork stopped: the process was restarted or stopped');
+    this.awCompacting = false;
     this.bg = [];
     this.running.clear();
     this.liveReqs.clear();
@@ -1180,6 +1190,7 @@ class ChatSession {
           const m = ev.compact_metadata || {};
           const pre = Number(m.pre_tokens) > 0 ? ` (was ${Math.round(m.pre_tokens / 1000)}k tokens)` : '';
           this.push({ role: 'info', md: `> Context compacted${this.awCompacting ? ' by autowork' : this.idleCompacting ? ' while idle, before the prompt cache expired' : m.trigger === 'auto' ? ' automatically' : m.trigger === 'manual' ? ' (manual)' : ''}${pre}` });
+          this.awNudged = 0; // usage dropped: the nudges start over
           for (const c of Object.values(this.chat.caches || {})) c.until = 0; // the old prefix is gone (for every model): cold until the next response
           this.postCache();
         }
@@ -1295,7 +1306,6 @@ class ChatSession {
   idleCompact(model, at, until) {
     this.idleTimer = null;
     const late = Date.now() - at, used = this.chat.context?.used || 0, min = Math.max(100000, Number(cfg().get('idleCompactMinTokens')) || 200000);
-    const hot = w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95;
     // Safety checks; the first failing one wins. "late": the timer fired after a sleep/suspend, so the cache may be cold already
     // (compacting a cold context costs a full-price request) - the CLI uses the same 60 s limit.
     const skip = !this.proc || this.disposed || !cfg().get('idleCompact') ? 'off'
@@ -1304,105 +1314,101 @@ class ChatSession {
       : model !== (this.chat.applied.model ?? '') ? 'model changed, the cache belongs to the old model (compacting on the new one is a full-price request)'
       : this.chat.caches?.[model]?.until !== until ? 'busy' // a newer request renewed the cache
       : used < min ? 'small'
-      : hot(lastUsage?.five_hour) || hot(lastUsage?.seven_day) ? 'near the plan limit'
+      : planHot() ? 'near the plan limit'
       : null;
     if (skip) {
       if (skip.length > 10) this.note(`Idle compaction skipped: ${skip}`);
       return;
     }
     this.idleCompacting = true;
-    this.setBusy(true);
-    this.agent('Compacting while idle, before the prompt cache expires...');
-    this.reqAt = Date.now();
-    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: '/compact' } }) + '\n');
+    this.startTurn('Compacting while idle, before the prompt cache expires...', '/compact');
   }
 
-  // ---------- /autowork: the agent works on a task across compactions ----------
-  // Protocol: the agent ends a turn with AW_MARKER when it is at a clean point and work is left; the extension then compacts and
-  // sends a continue message. A turn without the marker means done, and watching stops. The agent reads its context usage from a
-  // small file the extension keeps current (postContext -> writeAwUsage), so it can decide when to yield. Everything travels in
-  // user turns (not --append-system-prompt) so the mode can start mid-chat without a restart.
+  // ---------- autowork (global toggle): the agent compacts itself at clean points and continues ----------
+  // Protocol: when the context is getting large and work is left, the agent ends its message with AW_MARKER; the extension then
+  // compacts and sends a continue message. Nudges (claudeLite.autoworkNudges) ask for that as the context grows; the hard limit
+  // is the CLI's own auto-compact (autoCompactPercent). A turn without the marker is simply finished. The agent reads its context
+  // usage from a small file (postContext -> writeAwUsage). Everything travels in user turns (not --append-system-prompt), so
+  // switching it on or off never restarts the process.
 
-  autoworkCmd(arg) {
-    if (/^off$/i.test(arg)) return this.autowork ? this.stopAutowork('Autowork stopped by /autowork off') : this.note('Autowork is not running');
-    const m = /^(?:(\d{1,3})%\s+)?([\s\S]*)$/.exec(arg), task = m[2].trim();
-    if (!task) return this.note('Usage: /autowork [25%] <task>   (or /autowork off)');
-    if (this.busy) return;
-    const pct = Math.min(95, Math.max(5, Number(m[1]) || 25));
-    this.awFile = path.join(os.tmpdir(), `claude-lite-ctx-${this.chat.id}.txt`);
-    this.autowork = { pct, task, runs: 0, last: '' };
-    this.awCompacting = false;
-    this.writeAwUsage();
-    if (!this.sendUser(`/autowork ${m[1] ? m[1] + '% ' : ''}${task}`, this.awText(true), task)) return this.stopAutowork();
-    this.note(`Autowork on: compact + continue at about ${pct}% context, up to ${AW_MAX} times`);
+  awOn() { return !!cfg().get('autowork'); }
+
+  awText() {
+    return [
+      'AUTOWORK MODE. The chat UI keeps your context small by compacting it at clean stopping points.',
+      `Your live context usage is in a file; read it between steps with: cat "${this.awPath()}"`,
+      'When the context is getting large and work is left, finish the current step and end your final message with this exact marker on its own last line:',
+      AW_MARKER,
+      'Right before it, write a short handoff: what is done, what is next, key files and decisions. The UI then compacts the conversation and sends a continue message. If the work is done, or you need the user\'s input, end WITHOUT the marker. Do not use the marker otherwise.',
+    ].join('\n\n');
   }
 
   // The path as the agent's shell sees it (WSL mode: /mnt/c/...).
   awPath() {
-    const f = this.awFile, m = /^([a-z]):[\\/](.*)$/i.exec(f);
-    return cfg().get('useWsl') && m ? `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}` : f.replace(/\\/g, '/');
-  }
-
-  awText(first) {
-    const { pct, task } = this.autowork;
-    return [
-      first ? 'AUTOWORK MODE. The chat UI runs this task across context compactions.' : 'AUTOWORK MODE. The conversation was just compacted. Continue the task below from where you left off (the summary may have lost detail, so re-check files if unsure).',
-      `Your live context usage is in a file; read it between steps with: cat "${this.awPath()}"`,
-      `Aim to yield at a clean stopping point once usage is around ${pct}% or higher and work is still left. Yield by ending your final message with this exact marker on its own last line:`,
-      AW_MARKER,
-      'Right before the marker, write a short handoff: what is done, what is next, key files and decisions. The UI then compacts the conversation and sends you a continue message. If the task is fully done, or you need the user\'s input, end WITHOUT the marker: the UI then stops watching. Do not use the marker otherwise.',
-      `Task: ${task}`,
-    ].join('\n\n');
+    const f = this.awFile.replace(/\\/g, '/'), m = /^([a-z]):\/(.*)$/i.exec(f);
+    return cfg().get('useWsl') && m ? `/mnt/${m[1].toLowerCase()}/${m[2]}` : f;
   }
 
   writeAwUsage() {
-    const aw = this.autowork, c = this.chat.context;
-    if (!aw) return;
-    const text = (c ? `Context usage: ${Math.round((100 * c.used) / c.window)}% (${c.used.toLocaleString('en-US')} of ${c.window.toLocaleString('en-US')} tokens)` : 'Context usage: not known yet')
-      + `. Compact threshold: ${aw.pct}%.\n`;
-    if (text === aw.last) return;
-    aw.last = text;
+    if (!this.awOn()) return;
+    const c = this.chat.context, hard = hardLimit();
+    const text = `Context usage: ${c ? `${Math.round((100 * c.used) / c.window)}% (${c.used.toLocaleString('en-US')} of ${c.window.toLocaleString('en-US')} tokens)` : 'not known yet'}. `
+      + `Reminders at ${awNudges().map(n => n + '%').join(', ') || 'none'}${hard ? `; the CLI force-compacts at ${hard}%` : ''}.\n`;
+    if (text === this.awLast) return;
+    this.awLast = text;
     try { fs.writeFileSync(this.awFile, text); } catch { /* the agent then reads an old or missing file; not fatal */ }
   }
 
-  stopAutowork(why) {
-    if (!this.autowork) return;
-    this.autowork = null;
-    this.awCompacting = false;
-    try { fs.unlinkSync(this.awFile); } catch { /* already gone */ }
-    if (why && !this.disposed) this.push({ role: 'info', md: `> ${why}` });
-    this.note('');
+  // With every usage update while the agent works: once usage passes the next nudge percentage, send a reminder. It is a user
+  // turn, which the CLI delivers between tool calls (no interrupt).
+  awCheck() {
+    if (!this.awOn() || !this.busy || !this.proc || this.awCompacting || this.interrupted || !this.chat.context?.window) return;
+    const { used, window } = this.chat.context, p = (100 * used) / window, nudges = awNudges(), due = nudges.filter(n => p >= n).length;
+    if (due <= this.awNudged) return;
+    this.awNudged = due;
+    const hard = hardLimit();
+    const text = `AUTOWORK: context is at ${Math.round(p)}%${hard ? ` (the CLI force-compacts at ${hard}%)` : ''}. If work is left, finish the current step, write a short handoff and end your message with ${AW_MARKER} on its own last line. If you are done, just finish normally.`;
+    this.push({ role: 'info', md: `> Autowork reminder ${due}/${nudges.length} sent to the agent:\n>\n> ${text}` });
+    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: text } }) + '\n');
   }
 
-  // After every result: finish the compaction -> resume, or look for the marker -> compact.
+  // After every result: finish our compaction -> continue, or look for the marker -> compact.
   autoworkNext(interrupted, failed) {
-    const aw = this.autowork;
-    if (!aw) return;
-    if (interrupted || failed) return this.stopAutowork(`Autowork stopped: ${interrupted ? 'interrupted' : 'the turn failed'}`);
-    if (!this.proc || this.disposed || this.restoring) return this.stopAutowork('Autowork stopped: the process is gone');
-    if (this.awCompacting) { // the /compact turn is over: continue the task
-      this.awCompacting = false;
-      this.push({ role: 'info', md: `> Autowork: continuing (${aw.runs}/${AW_MAX})` });
-      this.setBusy(true);
-      this.agent('Autowork: continuing...');
-      this.reqAt = Date.now();
-      this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: this.awText(false) } }) + '\n');
-      return;
+    const compacting = this.awCompacting, max = Number(cfg().get('autoworkMaxRounds')) || 10;
+    this.awCompacting = false;
+    if (!this.awOn() || interrupted || failed || !this.proc || this.disposed || this.restoring) return;
+    const ask = this.chat.messages.findLast(m => m.role === 'user' && !m.rewound)?.md.slice(0, 2000) ?? ''; // the task: the user's last message
+    if (compacting) {
+      this.push({ role: 'info', md: `> Autowork: continuing (${this.awRuns}/${max})` });
+      return this.startTurn('Autowork: continuing...', `${this.awText()}\n\nThe conversation was just compacted. Continue from where you left off (the summary may have lost detail, so re-check files if unsure). The user's last message was:\n\n${ask}`);
     }
     const idx = this.chat.messages.length - 1, last = this.chat.messages[idx];
     const m = last?.role === 'assistant' && /\s*\[\[compact\+continue\]\]\s*$/.exec(last.md);
-    if (!m) return this.stopAutowork('Autowork finished: the agent ended without [[compact+continue]]');
+    if (!m) return;
     last.md = last.md.slice(0, m.index).trimEnd(); // the marker is protocol, not content
     this.upsert(idx);
-    const hot = w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95;
-    if (aw.runs >= AW_MAX) return this.stopAutowork(`Autowork stopped: ${AW_MAX} compact + continue rounds without the user (limit)`);
-    if (hot(lastUsage?.five_hour) || hot(lastUsage?.seven_day)) return this.stopAutowork('Autowork stopped: near the plan limit');
-    aw.runs++;
+    if (this.awRuns >= max) return this.push({ role: 'info', md: `> Autowork: ${max} compact + continue rounds without a message from you, stopping (send a message to go on)` });
+    if (planHot()) return this.push({ role: 'info', md: '> Autowork: near the plan limit, not continuing' });
+    this.awRuns++;
     this.awCompacting = true;
+    this.startTurn('Autowork: compacting...', `/compact Keep what is done, what is next, key files and decisions, and the user's last message: ${ask}`);
+  }
+
+  // The global toggle or its settings changed: tell the page, and keep the usage file in step.
+  syncAutowork() {
+    this.post({ type: 'autowork', on: this.awOn() });
+    if (this.awOn()) return this.writeAwUsage();
+    this.awBriefed = false;
+    this.awLast = '';
+    try { fs.unlinkSync(this.awFile); } catch { /* never written */ }
+  }
+
+  // A turn the extension starts by itself (idle compaction, autowork): no user bubble.
+  startTurn(status, content) {
     this.setBusy(true);
-    this.agent('Autowork: compacting...');
+    this.agent(status);
     this.reqAt = Date.now();
-    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: `/compact Keep the autowork task, what is done, what is next, key files and decisions. Task: ${aw.task}` } }) + '\n');
+    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content } }) + '\n');
   }
 
   // Durations (the webview clock can differ), null = unknown: the selected model's cache, and the longest-lived cache of any other
@@ -1528,6 +1534,7 @@ class ChatSession {
   postContext() {
     if (this.chat.context) this.post({ type: 'ctx', ...this.chat.context });
     this.writeAwUsage();
+    this.awCheck();
     this.updateStatusBar();
   }
 
@@ -1648,6 +1655,7 @@ function activate(context) {
   checkForUpdate(); // compares `claude --version` with the npm registry; never installs on its own
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
+    if (['autowork', 'autoworkNudges', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) for (const s of ChatSession.sessions.values()) s.syncAutowork();
     if (['cacheTtl', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) {
       cacheEnvRev++;
       for (const s of ChatSession.sessions.values()) s.syncPending();

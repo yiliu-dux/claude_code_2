@@ -125,9 +125,9 @@ log.addEventListener('click', e => {
   const msg = b && b.closest('.msg');
   if (msg) vscode.postMessage({ type: 'diff', idx: +msg.id.slice(1) });
 });
-// During a turn, Send stays usable only for /btw (which runs alongside it) and /autowork off.
+// During a turn, Send stays usable only for /btw (which runs alongside it).
 let busy = false;
-const isBtw = () => /^\/(btw |autowork off$)/i.test(input.value.trim());
+const isBtw = () => /^\/btw /i.test(input.value.trim());
 const syncSend = () => { $('send').disabled = busy && !isBtw(); };
 function setBusy(b) { busy = b; $('stop').disabled = !b; syncSend(); showAgent(); slashUpdate(); }
 // Status line: the agent's current activity (left; plus how long it has been at it while busy) and other notes (right).
@@ -204,6 +204,7 @@ window.addEventListener('message', ({ data: m }) => {
       }
       setModel(m.settings.model || '');
       setDeepseek(!!m.deepseek);
+      setAutowork(!!m.autowork);
       log.innerHTML = '';
       $('asks').replaceChildren();
       m.asks.forEach(addAsk);
@@ -225,6 +226,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'setting': if (m.key === 'model') setModel(m.value); else $(m.key).value = m.value; break;
     case 'models': buildModels(m); cliCmds = m.commands || []; slashUpdate(); break;
     case 'deepseek': setDeepseek(m.on); break;
+    case 'autowork': setAutowork(m.on); break;
   }
 });
 
@@ -252,6 +254,15 @@ function setDeepseek(on) {
   b.className = on ? 'on' : '';
   b.title = on ? 'Chats run against DeepSeek - model list from claudeLite.deepseek.models; click to switch back to Claude'
     : "Click to route every chat through DeepSeek's Anthropic-compatible API (settings: claudeLite.deepseek.*)";
+}
+
+// Autowork toggle: the host owns the global claudeLite.autowork setting; this only mirrors it.
+function setAutowork(on) {
+  const b = $('autowork');
+  b.textContent = 'Autowork: ' + (on ? 'on' : 'off');
+  b.className = on ? 'on' : '';
+  b.title = on ? 'The agent is reminded as the context grows and compacts itself at clean points, then continues (click to turn off)'
+    : 'Click to let the agent compact itself at clean points and continue by itself (settings: claudeLite.autowork*)';
 }
 
 // Model dropdown: exactly what the CLI reported (no fallback list) + any custom ID + "Custom...".
@@ -330,6 +341,7 @@ $('chats').onclick = () => vscode.postMessage({ type: 'pickChat' });
 $('refreshModels').onclick = () => vscode.postMessage({ type: 'refreshModels' });
 $('restart').onclick = () => vscode.postMessage({ type: 'restart' });
 $('deepseek').onclick = () => vscode.postMessage({ type: 'toggleDeepseek' });
+$('autowork').onclick = () => vscode.postMessage({ type: 'toggleAutowork' });
 $('settings').onclick = () => vscode.postMessage({ type: 'settings' });
 // top-right menu: opens on its button, closes on any item click, outside click or Escape
 const menu = $('menu');
@@ -344,7 +356,6 @@ const WRAPPER = [
   { name: 'fork', description: 'Fork a new chat from this conversation' },
   { name: 'rewind', description: 'Rewind the conversation and file edits to an earlier message' },
   { name: 'rename', argumentHint: '<name>', description: 'Rename this chat' },
-  { name: 'autowork', argumentHint: '[25%] <task>', description: 'Work on a task, compacting and continuing by itself (/autowork off to stop)', busyOk: true },
 ];
 let cliCmds = [], shown = [], sel = 0;
 const slash = $('slash');
