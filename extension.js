@@ -63,7 +63,8 @@ function toMarkdown(chat) {
   const head = `# ${chat.title}\n\n_${new Date(chat.created).toLocaleString()} | cwd \`${chat.cwd}\` | session \`${chat.sessionId || '-'}\`_\n`;
   const body = chat.messages.map(m =>
     m.role === 'user' ? `## You${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` :
-    m.role === 'assistant' ? `## Claude${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` : m.md);
+    m.role === 'assistant' ? `## Claude${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` :
+    m.role === 'info' ? `## System\n\n${m.md}` : m.md);
   return [head, ...body].join('\n\n') + '\n';
 }
 
@@ -887,11 +888,11 @@ class ChatSession {
 
   ctxNow() { const c = this.chat.context; return c?.window ? { used: c.used, window: c.window } : undefined; }
 
-  // Time to show beside a message: always for user and tool messages, for agent messages only after a silence (or at the chat start).
+  // Time to show beside a message: always for user, tool, /btw and rewind messages, for agent messages only after a silence (or at the chat start).
   stamp(idx) {
     const { messages } = this.chat, m = messages[idx], prev = messages[idx - 1];
     if (!m.ts) return 0;
-    return m.role === 'user' || m.role === 'tool' || (m.role === 'assistant' && (!prev?.ts || m.ts - prev.ts > 1000)) ? m.ts : 0;
+    return m.role === 'user' || m.role === 'tool' || m.role === 'btw' || m.stamped || (m.role === 'assistant' && (!prev?.ts || m.ts - prev.ts > 1000)) ? m.ts : 0;
   }
 
   async upsert(idx, streaming = false) {
@@ -1055,7 +1056,7 @@ class ChatSession {
       if (this.disposed) return; // tab closed (or chat deleted) meanwhile
     }
     this.chat.messages.slice(pick.idx).forEach(m => { m.rewound = true; }); // kept for the record, no longer part of the session
-    this.chat.messages.push({ role: 'info', md: `> Rewound to before: "${target.md.replace(/\s+/g, ' ').slice(0, 60)}"\n>\n> ${files}` });
+    this.push({ role: 'info', stamped: true, md: `> Rewound to before: "${target.md.replace(/\s+/g, ' ').slice(0, 60)}"\n>\n> ${files}` }); // stamped: shows time + context like other messages
     this.chat.lastUuid = target.resumeAt;
     this.chat.sessionId = null;
     this.chat.forkFrom = target.resumeAt ? sid : null;

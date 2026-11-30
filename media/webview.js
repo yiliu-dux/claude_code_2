@@ -92,10 +92,11 @@ function upsert(m) {
     t.title = new Date(m.ts).toLocaleString();
     if (m.role === 'user') { t.id = 't' + m.idx; t.classList.add('userts'); if (!row) el.before(t); }
     else {
-      // assistant text: inline at the start of the first paragraph; other first blocks get the label on its own line above
-      const first = el.firstElementChild;
-      if (first && first.tagName === 'P') first.prepend(t);
-      else { t.classList.add('blk'); el.prepend(t); }
+      // assistant text: the label on its own line above the first visible block
+      // (skip non-visual elements the renderer may emit first, e.g. <style>/<link>, the hidden <span id="markdown-mermaid" aria-hidden> marker, and empty paragraphs; they would hide the real first paragraph)
+      const first = [...el.children].find(c => !/^(STYLE|LINK|SCRIPT|META)$/.test(c.tagName) && !c.classList.contains('ts') && c.getAttribute('aria-hidden') !== 'true' && (c.tagName !== 'P' || c.textContent.trim() || c.querySelector('img, svg')));
+      t.classList.add('blk'); // own line above the first visible block, whatever it is
+      if (first) first.before(t); else el.prepend(t);
     }
   }
   if (m.role === 'user' && !m.rewound) {
