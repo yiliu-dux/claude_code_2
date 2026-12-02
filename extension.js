@@ -512,6 +512,8 @@ function fetchModels() {
   postModels();
   return modelFetch = (async () => {
     try {
+      // Logged out, the CLI's list lacks the models, which would show up as a misleading "default model isn't in the list".
+      if (await loggedIn() === false) { offerLogin(); throw new Error('Not logged in (run claude auth login)'); }
       const r = await controlRequest({ cwd: os.homedir(), settings: {} }, [], { subtype: 'initialize' });
       if (!r.models?.length) throw new Error('CLI returned no models');
       models = { state: 'ok', list: r.models, error: '', source: 'cli', commands: r.commands || [] };
@@ -641,6 +643,35 @@ async function checkForUpdate() {
   } else if (pick === 'Disable Check') {
     cfg().update('checkForUpdates', false, vscode.ConfigurationTarget.Global);
   }
+}
+
+// ---------- login (checked before the model list; the login itself runs in a terminal) ----------
+
+// true / false from `claude auth status` (JSON on stdout even when it exits non-zero); null = can't tell.
+function loggedIn() {
+  const [cmd, args] = claudeCmd(['auth', 'status']);
+  return new Promise(resolve => cp.execFile(cmd, args, { windowsHide: true, timeout: 30_000 }, (err, out) => {
+    try { const j = JSON.parse(out); resolve(typeof j.loggedIn === 'boolean' ? j.loggedIn : null); }
+    catch { resolve(null); }
+  }));
+}
+
+let loginTerm, loginPrompt = false;
+
+function runLogin() {
+  if (loginTerm && loginTerm.exitStatus === undefined) return loginTerm.show();
+  const [cmd, args] = claudeCmd(['auth', 'login']);
+  loginTerm = vscode.window.createTerminal({ name: 'claude login', shellPath: cmd, shellArgs: args });
+  loginTerm.show();
+}
+
+async function offerLogin() {
+  if (loginPrompt) return;
+  loginPrompt = true;
+  try {
+    const pick = await vscode.window.showWarningMessage('Claude Lite: not logged in to Claude.', 'Log in');
+    if (pick) runLogin();
+  } finally { loginPrompt = false; }
 }
 
 // ---------- 5h / weekly usage (account-wide, so it lives in the status bar) ----------
@@ -1654,6 +1685,9 @@ function activate(context) {
   showUsage(globalState.get('usage'));
   fetchModels(); // fetched fresh on every VS Code start (no tokens used); validates defaults when done
   checkForUpdate(); // compares `claude --version` with the npm registry; never installs on its own
+  context.subscriptions.push(vscode.window.onDidCloseTerminal(t => {
+    if (t === loginTerm) { loginTerm = undefined; fetchModels(); } // login finished (or abandoned): re-check and reload models
+  }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
     if (['autowork', 'autoworkNudges', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) for (const s of ChatSession.sessions.values()) s.syncAutowork();
@@ -1678,6 +1712,7 @@ function activate(context) {
     statusItem, usageItem, { dispose: () => clearInterval(ticker) },
     vscode.commands.registerCommand('claudeLite.newChat', () => ChatSession.open(newChat())),
     vscode.commands.registerCommand('claudeLite.openChat', pickChat),
+    vscode.commands.registerCommand('claudeLite.login', runLogin),
     vscode.commands.registerCommand('claudeLite.refreshModels', async () => {
       const list = await fetchModels();
       if (list) vscode.window.showInformationMessage(`Claude Lite: ${list.length} models loaded`);

@@ -17,7 +17,8 @@
       { "command": "claudeLite.openTranscript", "title": "Claude Lite: Open Current Chat as Markdown" },
       { "command": "claudeLite.renameChat", "title": "Claude Lite: Rename Chat..." },
       { "command": "claudeLite.openChatsFolder", "title": "Claude Lite: Reveal Chats Folder" },
-      { "command": "claudeLite.refreshModels", "title": "Claude Lite: Refresh Model List" }
+      { "command": "claudeLite.refreshModels", "title": "Claude Lite: Refresh Model List" },
+      { "command": "claudeLite.login", "title": "Claude Lite: Log in to Claude" }
     ],
     "keybindings": [
       { "command": "claudeLite.newChat", "key": "ctrl+alt+n", "when": "!terminalFocus" }

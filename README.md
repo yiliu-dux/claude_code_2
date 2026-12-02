@@ -39,6 +39,8 @@ Tools that need approval show a card above the message box with **Allow**, **Alw
 
 ## DeepSeek mode
 
+**Login check**: before the model list is fetched, `claude auth status` is run. If you are logged out, a warning offers **Log in**, which opens a terminal running `claude auth login` (also the command "Claude Lite: Log in to Claude"). When that terminal closes, the model list is fetched again. No misleading "default model isn't in the list" warning appears while logged out.
+
 The **DeepSeek** button in the top bar (to the right of Refresh Models) switches the whole window between Anthropic and [DeepSeek's Anthropic-compatible API](https://api-docs.deepseek.com/guides/anthropic_api). It is the `claudeLite.deepseek.enabled` setting and is global: it applies to every chat, not per tab. Switching re-points each open chat's model to that provider's default and shows **Send + Restart**; the running process is replaced, resuming the same session, on the next send.
 
 In DeepSeek mode every `claude` process is started with:
