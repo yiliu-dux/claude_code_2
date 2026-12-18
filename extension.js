@@ -979,11 +979,12 @@ class ChatSession {
   // One user turn. `text` is what the chat shows, `wire` what the CLI gets (differs when autowork adds its protocol); false = not sent.
   sendUser(text, wire = text) {
     if (this.proc && this.syncPending()) this.kill(); // provider / env settings changed: restart (kills background tasks too); start() resumes the session
-    if (this.chat.title === 'New chat') this.setTitle(text); // placeholder until autoName() replaces it
+    if (this.chat.title === 'New chat') this.setTitle(text.slice(0, 60)); // placeholder until autoName() replaces it
     // uuid = the CLI's file-checkpoint key for this turn (used by /rewind to restore files).
     const uuid = crypto.randomUUID();
     this.push({ role: 'user', md: text, uuid, resumeAt: this.chat.lastUuid || null });
     saveChat(this.chat);
+    this.autoName(1);
     if (!this.proc) this.start();
     if (!this.proc) return false;
     this.setBusy(true);
@@ -995,7 +996,8 @@ class ChatSession {
   }
 
   setTitle(text) {
-    this.chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 60);
+    // Not truncated: a long (or refused) auto title stays readable in the editor tab's tooltip.
+    this.chat.title = text.replace(/\s+/g, ' ').trim();
     this.panel.title = this.chat.title;
     saveChat(this.chat);
   }
@@ -1009,23 +1011,33 @@ class ChatSession {
   // After the first turn: ask a cheap, tool-less one-shot call for a short title (like /btw, not part of the session).
   // Failures are silent: the truncated first message stays. Skipped for forks and renamed chats (titleSet) and for
   // chats that already have several user messages (saved before this existed).
-  autoName() {
+  // Two stages (c.named 0 -> 1 -> 2): stage 1 when the first message is sent (user text only), stage 2 when the first
+  // turn has ended: the naming agent sees the current title and the final reply and answers KEEP or a new title.
+  // The reply is applied as is (no length limit, no rejection) so a refusal shows up in the tab title / tooltip.
+  autoName(stage) {
     const c = this.chat, users = c.messages.filter(m => m.role === 'user');
-    if (c.titleSet || this.naming || users.length !== 1) return;
-    const reply = c.messages.find(m => m.role === 'assistant');
-    this.naming = true;
+    if (c.titleSet || users.length !== 1 || (c.named || 0) >= stage) return;
+    const lastReply = [...c.messages].reverse().find(m => m.role === 'assistant');
+    if (stage === 2 && !lastReply) return;
+    c.named = stage;
+    const ask = stage === 1
+      ? `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on it. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n</conversation>`
+      : `The conversation below currently has the title "${c.title}". If it still describes the conversation well, reply with exactly KEEP. Otherwise reply with only a better title (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on the conversation.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
     const quick = { ...c, settings: { model: deepseekOn() ? c.settings.model : 'haiku' } }; // no effort/perms/thinking for a title
-    const p = spawnClaude(quick, ['-p', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
+    // No tools, no MCP servers, no settings/CLAUDE.md, no Claude Code system prompt: it can only return text.
+    const p = spawnClaude(quick, ['-p', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
+      '--system-prompt', 'You write short chat titles.', '--output-format', 'json']);
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.on('error', () => {});
     p.on('close', () => {
-      this.naming = false;
       let title = '';
-      try { title = JSON.parse(out).result.trim().replace(/^["'`]+|["'`.]+$/g, ''); } catch { /* keep the placeholder */ }
-      if (title && !c.titleSet && !this.disposed) { c.titleSet = true; this.setTitle(title); }
+      try { title = JSON.parse(out).result.trim().replace(/^["'`]+|["'`.]+$/g, ''); } catch { /* keep the current title */ }
+      if (!title || /^KEEP\b/i.test(title) || c.titleSet || this.disposed) return;
+      if (stage === 1 && c.named > 1) return; // stage 2 already started: it decides
+      this.setTitle(title);
     });
-    p.stdin.end(`Reply with only a short title (at most 6 words, no quotes, no punctuation at the end) for this conversation.\n\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant: ${(reply?.md || '').slice(0, 1000)}`);
+    p.stdin.end(ask);
   }
 
   // Side question: a throwaway, tool-less fork of the session. Never touches the main conversation.
@@ -1503,7 +1515,7 @@ class ChatSession {
     this.streamIdx = null;
     this.setBusy(false);
     saveChat(this.chat);
-    if (!interrupted && !failed) this.autoName();
+    if (!interrupted && !failed) this.autoName(2);
     this.autoworkNext(interrupted, failed);
   }
 
