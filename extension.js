@@ -337,24 +337,9 @@ function askDetail(name, input = {}) {
 const resultText = c => typeof c === 'string' ? c
   : Array.isArray(c) ? c.map(x => (x.type === 'text' ? x.text : `[${x.type}]`)).join('\n') : '';
 
-// ---------- DeepSeek mode: one global switch that routes every chat through DeepSeek's Anthropic-compatible API ----------
-
-// A claude process pointed at DeepSeek answers its `initialize` control request with Anthropic's built-in model
-// list (plus the env's model echoed back as "Custom model"), so the DeepSeek models come from a setting instead.
-const deepseekOn = () => !!cfg().get('deepseek.enabled');
-const deepseekModels = () => (cfg().get('deepseek.models') || '').split(',')
-  .map(v => v.trim()).filter(Boolean)
-  .map(v => ({ value: v, resolvedModel: v, displayName: v, description: 'DeepSeek', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] }));
-const deepseekDefaultModel = () => deepseekModels()[0]?.value || '';
-// Bumped whenever the endpoint/token/window change: a process started before that holds the old values, so it
-// needs a restart. A counter, not the values, so the token is never written into a chat file.
-let dsEnvRev = 0;
-// Same idea for the cache TTL / auto-compact threshold settings (env vars read once at process start).
+// Bumped when the cache TTL / auto-compact threshold settings change (env vars read once at process start),
+// so a process started before that needs a restart.
 let cacheEnvRev = 0;
-
-// The model a chat falls back to under the current provider (DeepSeek: first of its list, else the configured default).
-// Deliberately not normalized against the model list: that list still belongs to the other provider right after a switch.
-const providerDefaultModel = () => deepseekOn() ? deepseekDefaultModel() : (cfg().get('defaultModel') || '');
 
 // ---------- spawning claude (Windows or WSL) with the chat's model settings ----------
 
@@ -378,20 +363,12 @@ function spawnClaude(chat, args) {
 
   // Vars the child needs from our environment (WSL only forwards what WSLENV lists).
   const forward = ['MAX_THINKING_TOKENS', 'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING'];
-  if (deepseekOn()) {
-    env.ANTHROPIC_BASE_URL = c.get('deepseek.baseUrl') || 'https://api.deepseek.com/anthropic';
-    env.ANTHROPIC_AUTH_TOKEN = c.get('deepseek.authToken') || '';
-    env.ANTHROPIC_MODEL = s.model || deepseekDefaultModel(); // never fall back to a claude model name: DeepSeek bills it as v4-pro
-    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(c.get('deepseek.autoCompactWindow') || '');
-    forward.push('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW');
-  } else {
-    // Prompt cache TTL (5m|1h; "auto" = leave to the CLI) - not sent to DeepSeek, which has no prompt cache fields.
-    const ttl = c.get('cacheTtl');
-    if (ttl === '5m' || ttl === '1h') env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
-    else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
-    forward.push('CLAUDE_CODE_PROMPT_CACHE_TTL');
-  }
-  // Auto-compact at this % of the context window (only lowers the CLI's own threshold). DeepSeek mode sets its window above.
+  // Prompt cache TTL (5m|1h; "auto" = leave to the CLI).
+  const ttl = c.get('cacheTtl');
+  if (ttl === '5m' || ttl === '1h') env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
+  else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+  forward.push('CLAUDE_CODE_PROMPT_CACHE_TTL');
+  // Auto-compact at this % of the context window (only lowers the CLI's own threshold).
   if (hardLimit()) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(hardLimit());
   else delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
   forward.push('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE');
@@ -459,7 +436,7 @@ function normalizeModel(v) {
   if (!v) return { value: '', ok: true, info: models.list.find(x => x.value === 'default') };
   if (models.state !== 'ok') return { value: v, ok: null };
   // Match the list verbatim first: some entries carry a [1m] suffix in their value already (the CLI's own
-  // Fable, and DeepSeek's models), and the suffix handling below would strip it and never find them.
+  // Fable), and the suffix handling below would strip it and never find them.
   const eqv = s => s && s.toLowerCase() === v.toLowerCase();
   const exact = models.list.find(x => eqv(x.value)) || models.list.find(x => eqv(x.displayName));
   if (exact) return { value: exact.value === 'default' ? '' : exact.value, ok: true, info: exact };
@@ -499,15 +476,6 @@ function normalizeChats() {
 // Fetched on every activation and on "Refresh Models"; resolves to the list, or null on failure.
 function fetchModels() {
   if (modelFetch) return modelFetch;
-  // DeepSeek mode needs no process: the CLI only knows Anthropic's models, so the list is the setting.
-  if (deepseekOn()) {
-    const list = deepseekModels();
-    models = list.length ? { state: 'ok', list, error: '', source: 'deepseek' }
-      : { state: 'error', list: [], error: 'claudeLite.deepseek.models is empty', source: 'deepseek' };
-    if (models.state === 'ok') normalizeChats();
-    postModels();
-    return Promise.resolve(models.state === 'ok' ? models.list : null);
-  }
   models = { ...models, state: 'loading', error: '', source: 'cli' };
   postModels();
   return modelFetch = (async () => {
@@ -552,8 +520,7 @@ const SETTINGS = {
 // Returns sanitized defaults plus a list of problems (invalid values fall back to the CLI default).
 function checkDefaults() {
   const c = cfg(), problems = [];
-  // Under DeepSeek the claudeLite.defaultModel (a Claude alias) is meaningless: the first DeepSeek model is the default.
-  const s = { model: deepseekOn() ? deepseekDefaultModel() : c.get('defaultModel'), effort: c.get('defaultEffort'), thinking: c.get('defaultThinking'), permissionMode: c.get('defaultPermissionMode') };
+  const s = { model: c.get('defaultModel'), effort: c.get('defaultEffort'), thinking: c.get('defaultThinking'), permissionMode: c.get('defaultPermissionMode') };
   const m = normalizeModel(s.model);
   if (m.ok === false) { problems.push(`Default model "${s.model}" isn't in the model list`); s.model = ''; }
   else s.model = m.value;
@@ -727,12 +694,11 @@ class ChatSession {
     this.panel = panel;
     panel.iconPath = vscode.Uri.file(path.join(__dirname, 'icon.png'));
     this.proc = null;
-    chat.applied ??= { ...chat.settings, deepseek: deepseekOn() }; // what the claude process has: its start values, then each change the CLI confirmed
+    chat.applied ??= { ...chat.settings }; // what the claude process has: its start values, then each change the CLI confirmed
     if (!CHOICES.permissionMode.includes(chat.settings.permissionMode)) chat.settings.permissionMode = chat.applied.permissionMode = CHOICES.permissionMode[0]; // e.g. the removed 'manual'
     if (chat.cache) { chat.caches = { [chat.cache.model ?? chat.settings.model ?? '']: { ttl: chat.cache.ttl, until: chat.cache.until } }; delete chat.cache; } // chats saved with a single cache
     this.liveReqs = new Map(); // request_id -> { key, value } of setting changes sent to the running process, awaiting the CLI's answer
     this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started
-    this.appliedDsRev = null; // DeepSeek connection settings in force when the process started (see syncPending)
     this.busy = false;
     this.awFile = path.join(os.tmpdir(), `claude-lite-ctx-${chat.id}.txt`); // context usage for the agent (autowork on)
     this.awCompacting = false; // our /compact is running; its result triggers the continue message
@@ -800,7 +766,7 @@ class ChatSession {
     switch (m.type) {
       case 'ready': {
         const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx })));
-        this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, deepseek: deepseekOn(), autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
+        this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
         this.postAgent();
         this.syncPending();
         this.postContext();
@@ -820,8 +786,6 @@ class ChatSession {
         this.kill(); // the next message starts a fresh process (resuming the session) with the current settings
         this.note(this.proc === null ? 'Restarted - the next message starts a fresh process' : '');
         break;
-      case 'toggleDeepseek': // global setting: onDidChangeConfiguration re-points every chat
-        await cfg().update('deepseek.enabled', !deepseekOn(), vscode.ConfigurationTarget.Global); break;
       case 'toggleAutowork': // global setting: onDidChangeConfiguration updates every chat
         await cfg().update('autowork', !this.awOn(), vscode.ConfigurationTarget.Global); break;
       case 'settings': vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.claude-lite'); break;
@@ -890,10 +854,7 @@ class ChatSession {
 
   // Changes that need a new process (model, effort, thinking and permissions are applied live); the Send button shows "Send + Restart" for them.
   syncPending() {
-    const a = this.chat.applied, changes = [];
-    // toggling the global Claude/DeepSeek switch also needs a restart (different endpoint and model list)
-    if (!!a.deepseek !== deepseekOn()) changes.push(`Provider: ${a.deepseek ? 'DeepSeek' : 'Claude'} -> ${deepseekOn() ? 'DeepSeek' : 'Claude'}`);
-    if (deepseekOn() && this.appliedDsRev !== null && this.appliedDsRev !== dsEnvRev) changes.push('DeepSeek settings changed');
+    const changes = [];
     if (this.appliedCacheRev !== null && this.appliedCacheRev !== cacheEnvRev) changes.push('Cache TTL / auto-compact settings changed');
     this.post({ type: 'pending', restart: !!this.proc && changes.length > 0, changes });
     return changes.length > 0;
@@ -1023,7 +984,7 @@ class ChatSession {
     const ask = stage === 1
       ? `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on it. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n</conversation>`
       : `The conversation below currently has the title "${c.title}". If it still describes the conversation well, reply with exactly KEEP. Otherwise reply with only a better title (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on the conversation.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
-    const quick = { ...c, settings: { model: deepseekOn() ? c.settings.model : 'haiku' } }; // no effort/perms/thinking for a title
+    const quick = { ...c, settings: { model: 'haiku' } }; // no effort/perms/thinking for a title
     // No tools, no MCP servers, no settings/CLAUDE.md, no Claude Code system prompt: it can only return text.
     const p = spawnClaude(quick, ['-p', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
       '--system-prompt', 'You write short chat titles.', '--output-format', 'json']);
@@ -1147,8 +1108,7 @@ class ChatSession {
   }
 
   start() {
-    this.chat.applied = { ...this.chat.settings, deepseek: deepseekOn() };
-    this.appliedDsRev = dsEnvRev;
+    this.chat.applied = { ...this.chat.settings };
     this.appliedCacheRev = cacheEnvRev;
     // stdio: permission prompts arrive as can_use_tool requests (see askPermission). --allow-dangerously-skip-permissions
     // only makes a live switch to bypass possible; it does not enable bypass.
@@ -1672,22 +1632,7 @@ async function searchChats() {
   if (pick) ChatSession.open(loadChat(pick.id));
 }
 
-// ---------- provider switch: flipping claudeLite.deepseek.enabled re-points every open chat ----------
-
-let providerOn = null; // last value of claudeLite.deepseek.enabled we acted on
-
-function switchProvider() {
-  for (const s of ChatSession.sessions.values()) {
-    s.chat.settings.model = providerDefaultModel();
-    saveChat(s.chat); // not posted yet: normalizeChats() sends the normalized value once the new model list is in
-    s.post({ type: 'deepseek', on: deepseekOn() });
-    s.note(`${deepseekOn() ? 'DeepSeek' : 'Claude'} mode: model set to ${label(s.chat.settings.model) || 'default'} (restarts on next send)`);
-    s.syncPending();
-  }
-}
-
 function activate(context) {
-  providerOn = deepseekOn();
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusItem.command = 'claudeLite.openChat';
   usageItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
@@ -1707,17 +1652,6 @@ function activate(context) {
       cacheEnvRev++;
       for (const s of ChatSession.sessions.values()) s.syncPending();
     }
-    if (!e.affectsConfiguration('claudeLite.deepseek')) return;
-    // Endpoint/token/window: running processes hold the old values, so flag them for a restart (never a refetch:
-    // typing a token would otherwise spawn a claude process per keystroke).
-    if (['baseUrl', 'authToken', 'autoCompactWindow'].some(k => e.affectsConfiguration(`claudeLite.deepseek.${k}`))) dsEnvRev++;
-    if (e.affectsConfiguration('claudeLite.deepseek.enabled') && deepseekOn() !== providerOn) {
-      providerOn = deepseekOn();
-      switchProvider(); // re-points every chat and syncs it
-    } else {
-      for (const s of ChatSession.sessions.values()) s.syncPending();
-    }
-    if (e.affectsConfiguration('claudeLite.deepseek.enabled') || e.affectsConfiguration('claudeLite.deepseek.models')) fetchModels();
   }));
   const ticker = setInterval(() => showUsage(), 60_000); // keep "resets in" current
   context.subscriptions.push(

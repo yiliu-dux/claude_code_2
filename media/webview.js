@@ -204,7 +204,6 @@ window.addEventListener('message', ({ data: m }) => {
         $(k).value = m.settings[k] ?? '';
       }
       setModel(m.settings.model || '');
-      setDeepseek(!!m.deepseek);
       setAutowork(!!m.autowork);
       log.innerHTML = '';
       $('asks').replaceChildren();
@@ -226,7 +225,6 @@ window.addEventListener('message', ({ data: m }) => {
     case 'rate': setRate(m); break;
     case 'setting': if (m.key === 'model') setModel(m.value); else $(m.key).value = m.value; break;
     case 'models': buildModels(m); cliCmds = m.commands || []; slashUpdate(); break;
-    case 'deepseek': setDeepseek(m.on); break;
     case 'autowork': setAutowork(m.on); break;
   }
 });
@@ -248,15 +246,6 @@ function addAsk({ id, title, detail, canAlways }) {
   $('asks').append(card);
 }
 
-// DeepSeek toggle: the host owns the global claudeLite.deepseek.enabled setting; this only mirrors it.
-function setDeepseek(on) {
-  const b = $('deepseek');
-  b.textContent = 'DeepSeek: ' + (on ? 'on' : 'off');
-  b.className = on ? 'on' : '';
-  b.title = on ? 'Chats run against DeepSeek - model list from claudeLite.deepseek.models; click to switch back to Claude'
-    : "Click to route every chat through DeepSeek's Anthropic-compatible API (settings: claudeLite.deepseek.*)";
-}
-
 // Autowork toggle: the host owns the global claudeLite.autowork setting; this only mirrors it.
 function setAutowork(on) {
   const b = $('autowork');
@@ -268,16 +257,14 @@ function setAutowork(on) {
 
 // Model dropdown: exactly what the CLI reported (no fallback list) + any custom ID + "Custom...".
 let curModel = '', models = null;
-function buildModels({ state, list, error, source }) {
+function buildModels({ state, list, error }) {
   models = list;
-  const ds = source === 'deepseek';
   const btn = $('refreshModels');
   btn.disabled = state === 'loading';
-  btn.textContent = state === 'loading' ? 'Loading models...' : state === 'error' ? 'Models failed - retry' : ds ? 'Reload Models' : 'Refresh Models';
+  btn.textContent = state === 'loading' ? 'Loading models...' : state === 'error' ? 'Models failed - retry' : 'Refresh Models';
   btn.className = state === 'error' ? 'warn' : '';
   btn.title = state === 'error' ? 'Model list fetch failed: ' + error
-    : state === 'ok' ? (ds ? list.length + ' DeepSeek models (claudeLite.deepseek.models) - click to reload'
-      : list.length + ' models from the CLI - click to re-fetch')
+    : state === 'ok' ? list.length + ' models from the CLI - click to re-fetch'
     : 'Asking the CLI for its model list...';
   if (state === 'error') setNote('Could not fetch model list: ' + error);
   const sel = $('model');
@@ -341,7 +328,6 @@ $('archive').onclick = () => vscode.postMessage({ type: 'archive' });
 $('chats').onclick = () => vscode.postMessage({ type: 'pickChat' });
 $('refreshModels').onclick = () => vscode.postMessage({ type: 'refreshModels' });
 $('restart').onclick = () => vscode.postMessage({ type: 'restart' });
-$('deepseek').onclick = () => vscode.postMessage({ type: 'toggleDeepseek' });
 $('autowork').onclick = () => vscode.postMessage({ type: 'toggleAutowork' });
 $('settings').onclick = () => vscode.postMessage({ type: 'settings' });
 // top-right menu: opens on its button, closes on any item click, outside click or Escape
