@@ -32,7 +32,7 @@ function Add-Text($name, $text) {
 try {
   Add-Text 'extension.vsixmanifest' $manifest
   Add-Text '[Content_Types].xml' $types
-  foreach ($f in 'package.json', 'icon.png', 'extension.js', 'README.md', 'media/webview.html', 'media/webview.css', 'media/webview.js') {
+  foreach ($f in 'package.json', 'icon.png', 'extension.js', 'common.js', 'claude.js', 'codex.js', 'README.md', 'media/webview.html', 'media/webview.css', 'media/webview.js') {
     if (Test-Path "$root\$f") { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$root\$f", "extension/$f") }
   }
 } finally { $zip.Dispose() }

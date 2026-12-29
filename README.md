@@ -1,6 +1,6 @@
 # Claude Lite
 
-Minimal VS Code wrapper around the `claude` CLI (uses your logged-in subscription). Zero dependencies, no build step.
+Minimal VS Code wrapper around the `claude` and `codex` CLIs (uses your logged-in subscriptions). Zero dependencies, no build step.
 
 - **Chat tab**: a normal editor tab; responses render as markdown, your own messages show verbatim (newlines, indentation and `#` preserved); `Ctrl+F` finds text in it (every match highlighted yellow with black text, the current one orange; Enter / Shift+Enter step forward / back, Escape closes and returns to the message box).
 - **Top bar**: Archive Current (archives the current chat and closes its tab), Chats, Refresh Models (the list is fetched from the CLI on start), a live context-usage bar with a prompt-cache countdown (`cache warm 4m` / `cache cold` / `cache unknown`; an estimate from the last response, since the CLI reports no expiry), 5h/7d rate-limit usage, and Open as .md (the chat's transcript).
@@ -15,7 +15,59 @@ Minimal VS Code wrapper around the `claude` CLI (uses your logged-in subscriptio
 - **File links**: file paths in the output (relative, absolute, `~/`, with optional `:line[:col]` or `#L<line>`) become links that open the file beside the chat at that line. Only files that exist are linked; WSL paths (`/mnt/c/...`, `/home/...`) and Git Bash paths (`/c/...`) are mapped to Windows ones. A partial path such as `README.md` or `src/util.js` links to the most recent file with that name that the chat read or edited, falling back to the chat's working directory. Links are added when a message is complete, not while it streams.
 - **History**: every chat is saved to `~/.claude-lite/chats/<id>.json` + `<id>.md`. Use `Claude Lite: Open Chat…`, `Search All Chats…`, or open the `.md` directly.
 
-See [updates.md](updates.md) for notes on recent fixes and changes.
+## Providers: Claude and Codex
+
+The dropdown left of the model dropdown (click or scroll wheel) picks the provider for a new chat (default from `claudeLite.provider`). It locks once the chat has messages; chats made before this existed are Claude chats. Each chat has its own backend process:
+
+- **Claude**: `claude -p` stream-json, as described below.
+- **Codex**: one `codex app-server` (JSON-RPC over stdio) per chat, one Codex thread per chat. Uses your Codex login (the Login button runs `codex login`). Set `claudeLite.codexPath` if `codex` is not on PATH.
+
+Both share the same UI: models, effort, perms, approval cards, `/btw`, `/fork`, `/rewind`, `/compact`, autowork, auto titles, context bar and usage. The `claudeLite.default*` settings are Claude values; Codex uses them only where they fit.
+
+Differences for Codex:
+- Perms: **auto_review** (a reviewer agent decides what may leave the workspace sandbox) and **read-only** (read-only sandbox; you are asked). Claude chats have **auto** and **plan**. There is no bypass mode.
+- The cache countdown assumes `claudeLite.codexCacheTtl` (default 30m); Codex reports no lifetime and cannot be asked for one. No idle compaction, no thinking budget.
+- `/rewind` and `/fork` use `thread/fork`. Files are NOT restored on rewind (Codex has no file checkpoints); the chat says so.
+- `/compact` is handled by the extension (`thread/compact/start`). Autowork nudges use `turn/steer`.
+- Usage shows the account's rate-limit windows (e.g. 30d on the free plan).
+
+**WSL**: `claudeLite.useWsl` runs both CLIs inside WSL. Each must be installed there (`npm i -g @openai/codex` for Codex); the Windows npm shim reached through /mnt/c does not work.
+
+## Shared instructions and memory (optional setup)
+
+Not part of the extension: a way to give both CLIs, on Windows and in WSL, one global instruction file and one memory folder. Below, `<shared>` is any synced folder (e.g. in Google Drive) holding `CLAUDE.md`; in WSL use its `/mnt/c/...` path.
+
+**Read by default**
+
+| | Claude Code | Codex |
+|---|---|---|
+| Global | `~/.claude/CLAUDE.md` (also `~/.claude/rules/*.md`) | `~/.codex/AGENTS.md` (`AGENTS.override.md` wins) |
+| Project | `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` in the cwd and its parents; subfolders when files there are used | one file per folder from the git root to the cwd: `AGENTS.override.md`, else `AGENTS.md`, else a fallback name |
+| The other tool's file | `AGENTS.md`, only if there is no project `CLAUDE.md` (v2.1.277+) | `CLAUDE.md`, only with the setting below |
+
+`~` is `%USERPROFILE%` on Windows and `$HOME` in WSL; the two are separate, so each needs its own link.
+
+**Global file** (symlinks everywhere, so an edit through any of these paths changes the shared file; remove or merge an existing file at the link path first)
+
+| Where | How |
+|---|---|
+| Claude, Windows | in an **administrator** PowerShell: `New-Item -ItemType SymbolicLink -Path $env:USERPROFILE\.claude\CLAUDE.md -Target <shared>\CLAUDE.md` |
+| Claude, WSL | `ln -s <shared>/CLAUDE.md ~/.claude/CLAUDE.md` |
+| Codex, Windows | in an **administrator** PowerShell: `New-Item -ItemType SymbolicLink -Path $env:USERPROFILE\.codex\AGENTS.md -Target <shared>\CLAUDE.md` |
+| Codex, WSL | `ln -s <shared>/CLAUDE.md ~/.codex/AGENTS.md` |
+
+**Settings** (on each side)
+
+`~/.codex/config.toml`, above the first `[table]`:
+
+```toml
+project_doc_fallback_filenames = ["CLAUDE.md"]
+project_doc_max_bytes = 65536   # default 32 KiB
+```
+
+`~/.claude/settings.json`: `"autoMemoryEnabled": false`. Codex memories are off by default.
+
+**Memory**: with the built-in memory off, say in the global file where memories go (e.g. `<shared>/memory/<project folder name>/MEMORY.md`, read at the start of work). Keep that file short and point to topic files, read only when needed. This is an instruction the agents follow, not something enforced; Codex asks for approval to write outside the workspace and cannot write in read-only mode.
 
 ## Install
 ```powershell
@@ -33,7 +85,7 @@ Thinking budget is passed via `MAX_THINKING_TOKENS`. Set `claudeLite.useWsl` to 
 
 `claudeLite.cacheTtl` (default `1h`; `5m` or `auto` = CLI decides) sets the prompt cache lifetime (`CLAUDE_CODE_PROMPT_CACHE_TTL`). `claudeLite.autoCompactPercent` (default `30`, 0 = CLI default) is the hard limit: the CLI auto-compacts when the context reaches that percent of the window (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`; it can only lower the CLI threshold). Both apply when a chat's process next starts (the Send button shows "Send + Restart"). A compaction adds a line to the chat ("Context compacted automatically (was 120k tokens)").
 
-On startup the extension compares `claude --version` with the newest published version (npm registry, using the CLI's `autoUpdatesChannel`, `latest` in WSL mode) and warns if it is out of date. It never updates on its own: the warning's **Run claude update** button runs `claude update` in a terminal. Turn the check off with `claudeLite.checkForUpdates`.
+On startup the extension compares `claude --version` and `codex --version` with the newest published versions (npm registry; Claude follows the CLI's `autoUpdatesChannel`, `latest` in WSL mode) and warns if one is out of date. It never updates on its own: the warning's **Run claude update** / **Run codex update** button runs that command in a terminal. Close Codex chats first (top-bar Restart), since Windows cannot replace a running `codex.exe`. Turn the check off with `claudeLite.checkForUpdates`.
 
 Tools that need approval show a card above the message box with **Allow**, **Always allow** (saves the CLI's tool rule) and **Deny**. Changing the **perms** dropdown applies immediately to the running process (no restart); if the CLI refuses the switch a warning appears and the dropdown goes back. The CLI's `AskUserQuestion` tool is disabled (not supported yet).
 

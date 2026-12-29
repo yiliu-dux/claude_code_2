@@ -6,8 +6,10 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const https = require('https');
+const { cfg, runCli, cliCmd, normalizeModel, supportsEffort } = require('./common');
+const { ClaudeBackend } = require('./claude');
+const { CodexBackend } = require('./codex');
 
-const cfg = () => vscode.workspace.getConfiguration('claudeLite');
 let statusItem;
 
 // ---------- storage: one <id>.json (source of truth) + <id>.md (readable/greppable) per chat ----------
@@ -19,17 +21,19 @@ function chatsDir() {
 }
 const chatFile = (id, ext) => path.join(chatsDir(), `${id}.${ext}`);
 
-function newChat() {
+function newChat(provider = cfg().get('provider')) {
+  if (!(provider in PROVIDERS)) provider = 'claude';
   const d = new Date(), p2 = n => String(n).padStart(2, '0');
   const ts = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
   return {
     id: `${ts}_${crypto.randomBytes(2).toString('hex')}`,
     title: 'New chat',
     cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir(),
-    sessionId: null,
+    provider, // 'claude' | 'codex': fixed once the chat has messages
+    sessionId: null, // the CLI's session (Claude) / thread (Codex) id
     created: Date.now(),
     updated: Date.now(),
-    settings: checkDefaults().settings,
+    settings: checkDefaults(provider).settings,
     context: null,
     messages: [], // { role: 'user'|'assistant'|'tool'|'info'|'btw', md }
   };
@@ -63,7 +67,7 @@ function toMarkdown(chat) {
   const head = `# ${chat.title}\n\n_${new Date(chat.created).toLocaleString()} | cwd \`${chat.cwd}\` | session \`${chat.sessionId || '-'}\`_\n`;
   const body = chat.messages.map(m =>
     m.role === 'user' ? `## You${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` :
-    m.role === 'assistant' ? `## Claude${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` :
+    m.role === 'assistant' ? `## ${providerOf(chat).label}${m.rewound ? ' (rewound)' : ''}\n\n${m.md}` :
     m.role === 'info' ? `## System\n\n${m.md}` : m.md);
   return [head, ...body].join('\n\n') + '\n';
 }
@@ -337,127 +341,29 @@ function askDetail(name, input = {}) {
 const resultText = c => typeof c === 'string' ? c
   : Array.isArray(c) ? c.map(x => (x.type === 'text' ? x.text : `[${x.type}]`)).join('\n') : '';
 
-// Bumped when the cache TTL / auto-compact threshold settings change (env vars read once at process start),
-// so a process started before that needs a restart.
-let cacheEnvRev = 0;
+// ---------- providers: Claude and Codex behind one interface (claude.js, codex.js) ----------
 
-// ---------- spawning claude (Windows or WSL) with the chat's model settings ----------
+const PROVIDERS = { claude: ClaudeBackend, codex: CodexBackend };
+const providerOf = chat => PROVIDERS[chat.provider] || ClaudeBackend; // chats saved before Codex support have no provider
+const NAMES = { model: 'Model', effort: 'Effort', thinking: 'Thinking', permissionMode: 'Permissions' }; // for notes
+const optionsOf = B => Object.fromEntries(Object.entries(B.CHOICES).map(([k, vs]) => [k, vs.map(v => [v, B.LABELS[v] ?? v])]));
 
 const AW_MARKER = '[[compact+continue]]'; // autowork: the agent's "compact me and continue" signal
 const awNudges = () => (cfg().get('autoworkNudges') || []).map(Number).filter(n => n > 0 && n < 100).sort((a, b) => a - b); // context % at which the agent is reminded
-const hardLimit = () => { const n = Number(cfg().get('autoCompactPercent')); return n >= 1 && n <= 100 ? Math.round(n) : 0; }; // the CLI's own auto-compact %, 0 = its default
-const STREAM_ARGS =['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
 
-function spawnClaude(chat, args) {
-  const c = cfg(), s = chat.settings;
-  args = [...args];
-  if (s.model) args.push('--model', s.model);
-  if (s.effort) args.push('--effort', s.effort);
-  if (s.permissionMode) args.push('--permission-mode', s.permissionMode);
-  args.push(...c.get('extraArgs'));
+// ---------- model lists: asked from each CLI itself (same data as its own model picker) ----------
 
-  // File checkpointing is off by default in -p mode; /rewind needs it to restore files via `rewind_files`.
-  const env = { ...process.env, CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1' };
-  if (s.thinking === 'off') env.MAX_THINKING_TOKENS = '0';
-  else if (/^\d+$/.test(s.thinking || '')) env.MAX_THINKING_TOKENS = s.thinking;
-
-  // Vars the child needs from our environment (WSL only forwards what WSLENV lists).
-  const forward = ['MAX_THINKING_TOKENS', 'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING'];
-  // Prompt cache TTL (5m|1h; "auto" = leave to the CLI).
-  const ttl = c.get('cacheTtl');
-  if (ttl === '5m' || ttl === '1h') env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
-  else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
-  forward.push('CLAUDE_CODE_PROMPT_CACHE_TTL');
-  // Auto-compact at this % of the context window (only lowers the CLI's own threshold).
-  if (hardLimit()) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(hardLimit());
-  else delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
-  forward.push('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE');
-
-  let cmd = c.get('claudePath') || 'claude', cwd = chat.cwd;
-  if (c.get('useWsl')) {
-    args = ['--cd', cwd, '--', 'bash', '-lc', 'exec claude "$@"', 'claude', ...args];
-    cmd = 'wsl.exe';
-    cwd = undefined;
-    env.WSLENV = [env.WSLENV, ...forward].filter(Boolean).join(':');
-  }
-  const p = cp.spawn(cmd, args, { cwd, env, windowsHide: true });
-  // A missing cwd makes spawn fail with a misleading "spawn claude ENOENT"; say what is really wrong.
-  // Registered first, so the callers' 'error' handlers see the corrected message.
-  if (cwd && !fs.existsSync(cwd)) p.on('error', e => { e.message = `working directory does not exist: ${cwd}`; });
-  p.stdout.setEncoding('utf8'); // decodes multi-byte characters split across chunks
-  p.stderr.setEncoding('utf8');
-  p.stdin.on('error', () => { /* process gone; reported by its 'error' / 'close' handlers */ });
-  return p;
-}
-
-// Calls onEvent for each JSON line of a stream; other lines are skipped.
-function onJsonLines(stream, onEvent) {
-  let buf = '';
-  stream.on('data', d => {
-    buf += d;
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      let ev;
-      try { ev = JSON.parse(line); } catch { continue; }
-      onEvent(ev);
-    }
-  });
-}
-
-// One stream-json control request against a short-lived process; resolves to the response payload or throws.
-function controlRequest(chat, args, request, timeoutMs = 30_000) {
-  return new Promise((resolve, reject) => {
-    const p = spawnClaude(chat, [...STREAM_ARGS, ...args]);
-    let errTail = '';
-    const done = (err, res) => { clearTimeout(timer); try { p.kill(); } catch { /* gone */ } err ? reject(new Error(err)) : resolve(res); };
-    const timer = setTimeout(() => done(`timed out after ${timeoutMs / 1000}s`), timeoutMs);
-    p.stderr.on('data', d => { errTail = (errTail + d).slice(-500); });
-    onJsonLines(p.stdout, ev => {
-      if (ev.type !== 'control_response' || ev.response?.request_id !== 'req') return;
-      if (ev.response.subtype === 'error') done(ev.response.error || 'error');
-      else done(null, ev.response.response || {});
-    });
-    p.on('error', e => done(`could not start claude: ${e.message}`));
-    p.on('close', code => done(`claude exited (code ${code}) ${errTail.trim()}`.trim()));
-    p.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'req', request }) + '\n');
-  });
-}
-
-// ---------- model list: asked from the CLI itself (same data as its /model picker) ----------
-
-// No fallback list on purpose: if the fetch fails the UI says so.
-let models = { state: 'loading', list: [], error: '', source: 'cli' }, modelFetch = null;
-
-// Maps an alias / ID / display name ("Opus 5.5") to the CLI's value. ok=null means "can't tell yet".
-function normalizeModel(v) {
-  v = (v || '').trim();
-  if (!v) return { value: '', ok: true, info: models.list.find(x => x.value === 'default') };
-  if (models.state !== 'ok') return { value: v, ok: null };
-  // Match the list verbatim first: some entries carry a [1m] suffix in their value already (the CLI's own
-  // Fable), and the suffix handling below would strip it and never find them.
-  const eqv = s => s && s.toLowerCase() === v.toLowerCase();
-  const exact = models.list.find(x => eqv(x.value)) || models.list.find(x => eqv(x.displayName));
-  if (exact) return { value: exact.value === 'default' ? '' : exact.value, ok: true, info: exact };
-  const base = v.replace(/\[1m\]$/i, ''), suffix = v.slice(base.length).toLowerCase();
-  const eq = s => s && s.toLowerCase() === base.toLowerCase();
-  const m = models.list.find(x => eq(x.value)) || models.list.find(x => eq(x.displayName));
-  if (m) return { value: m.value === 'default' ? '' : m.value + suffix, ok: true, info: m };
-  // A pinned full ID (e.g. claude-opus-5-5) stays pinned rather than becoming a floating alias.
-  const r = models.list.find(x => eq(x.resolvedModel));
-  return r ? { value: r.resolvedModel + suffix, ok: true, info: r } : { value: v, ok: false };
-}
-const supportsEffort = (info, level) => !!info.supportsEffort && (!info.supportedEffortLevels || info.supportedEffortLevels.includes(level));
+const modelFetches = {}; // provider -> pending fetch
 
 function postModels(target) {
-  for (const s of target ? [target] : ChatSession.sessions.values()) s.post({ type: 'models', ...models });
+  for (const s of target ? [target] : ChatSession.sessions.values()) s.post({ type: 'models', provider: s.chat.provider, ...s.B.models });
 }
 
 // Fix up chats whose model was set before the current list was known (e.g. "Opus 5.5" -> "opus").
-function normalizeChats() {
+function normalizeChats(provider) {
   for (const s of ChatSession.sessions.values()) {
-    const m = normalizeModel(s.chat.settings.model), renamed = m.ok && m.value !== s.chat.settings.model;
+    if (s.chat.provider !== provider) continue;
+    const m = normalizeModel(s.B.models, s.chat.settings.model), renamed = m.ok && m.value !== s.chat.settings.model;
     if (m.ok === false) s.note(`Warning: model "${s.chat.settings.model}" isn't in the model list`);
     if (renamed) { // only the spelling changes: keep what the process and its cache are recorded under in step
       const old = s.chat.settings.model;
@@ -470,105 +376,85 @@ function normalizeChats() {
     if (renamed || effortFix) saveChat(s.chat);
     s.post({ type: 'setting', key: 'model', value: s.chat.settings.model });
   }
-  warnDefaults();
+  if (provider === 'claude') warnDefaults();
 }
 
-// Fetched on every activation and on "Refresh Models"; resolves to the list, or null on failure.
-function fetchModels() {
-  if (modelFetch) return modelFetch;
-  models = { ...models, state: 'loading', error: '', source: 'cli' };
+// Fetched on activation (the default provider), when a chat of the other provider opens, and on "Refresh Models".
+// No fallback list on purpose: if the fetch fails the UI says so. Resolves to the list, or null on failure.
+function fetchModels(provider = 'claude') {
+  const B = PROVIDERS[provider];
+  if (modelFetches[provider]) return modelFetches[provider];
+  B.models = { ...B.models, state: 'loading', error: '' };
   postModels();
-  return modelFetch = (async () => {
+  return modelFetches[provider] = (async () => {
     try {
       // Logged out, the CLI's list lacks the models, which would show up as a misleading "default model isn't in the list".
-      if (await loggedIn() === false) { offerLogin(); throw new Error('Not logged in (run claude auth login)'); }
-      const r = await controlRequest({ cwd: os.homedir(), settings: {} }, [], { subtype: 'initialize' });
-      if (!r.models?.length) throw new Error('CLI returned no models');
-      models = { state: 'ok', list: r.models, error: '', source: 'cli', commands: r.commands || [] };
+      if (await B.loggedIn() === false) { offerLogin(provider); throw new Error(`Not logged in (run ${provider} ${B.loginArgs.join(' ')})`); }
+      B.models = { ...(await B.fetchModels()), state: 'ok', error: '' };
     } catch (e) {
-      models = { state: 'error', list: [], error: e.message, source: 'cli' };
+      B.models = { state: 'error', list: [], error: e.message, commands: [] };
     }
-    modelFetch = null;
+    delete modelFetches[provider];
     // Normalize first, so the webview rebuilds the dropdown around the final value instead of keeping a stale "(custom)".
-    if (models.state === 'ok') normalizeChats();
+    if (B.models.state === 'ok') normalizeChats(provider);
     postModels();
-    return models.state === 'ok' ? models.list : null;
+    return B.models.state === 'ok' ? B.models.list : null;
   })();
 }
+const ensureModels = provider => { if (PROVIDERS[provider].models.state === 'loading' && !modelFetches[provider]) fetchModels(provider); };
 
 // ---------- validating user defaults against what the CLI / this UI actually support ----------
 
-// Dropdown values (the first one is the fallback for an invalid default) and their labels where they differ.
-// package.json repeats the values as the enums of the claudeLite.default* settings.
-const CHOICES = {
-  effort: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
-  thinking: ['default', 'off', '4000', '16000', '32000', '64000'],
-  permissionMode: ['auto', 'acceptEdits', 'dontAsk', 'plan', 'bypassPermissions'],
-};
-const LABELS = { '': 'default', 4000: '4k', 16000: '16k', 32000: '32k', 64000: '64k', bypassPermissions: 'bypass' };
-const label = v => LABELS[v] ?? v;
-const OPTIONS = Object.fromEntries(Object.entries(CHOICES).map(([k, vs]) => [k, vs.map(v => [v, label(v)])]));
-// The per-chat settings that change on the running process: name for notes, and the control request that applies a value
-// (start() passes the same values as flags/env). The CLI uses a change from the next API request on, never the one in flight.
-const SETTINGS = {
-  model: { name: 'Model', req: v => ({ subtype: 'set_model', model: v || undefined }) },
-  effort: { name: 'Effort', req: v => ({ subtype: 'apply_flag_settings', settings: { effortLevel: v || null } }) },
-  thinking: { name: 'Thinking', req: v => ({ subtype: 'set_max_thinking_tokens', max_thinking_tokens: v === 'off' ? 0 : /^\d+$/.test(v) ? Number(v) : null }) },
-  permissionMode: { name: 'Permissions', req: v => ({ subtype: 'set_permission_mode', mode: v }) },
-};
-
 // Returns sanitized defaults plus a list of problems (invalid values fall back to the CLI default).
-function checkDefaults() {
-  const c = cfg(), problems = [];
-  const s = { model: c.get('defaultModel'), effort: c.get('defaultEffort'), thinking: c.get('defaultThinking'), permissionMode: c.get('defaultPermissionMode') };
-  const m = normalizeModel(s.model);
-  if (m.ok === false) { problems.push(`Default model "${s.model}" isn't in the model list`); s.model = ''; }
+// The default* settings are written for Claude: for Codex only the values that fit are taken over, silently.
+function checkDefaults(provider = 'claude') {
+  const B = PROVIDERS[provider], c = cfg(), problems = [], warn = p => provider === 'claude' && problems.push(p);
+  const s = provider === 'claude'
+    ? { model: c.get('defaultModel'), effort: c.get('defaultEffort'), thinking: c.get('defaultThinking'), permissionMode: c.get('defaultPermissionMode') }
+    : { model: '', effort: c.get('defaultEffort'), thinking: 'default', permissionMode: c.get('defaultPermissionMode') };
+  const m = normalizeModel(B.models, s.model);
+  if (m.ok === false) { warn(`Default model "${s.model}" isn't in the model list`); s.model = ''; }
   else s.model = m.value;
-  for (const [k, list] of Object.entries(CHOICES)) {
-    if (!list.includes(s[k] ?? '')) { problems.push(`Default ${k} "${s[k]}" isn't one of: ${list.filter(Boolean).join(', ')}`); s[k] = list[0]; }
+  for (const [k, list] of Object.entries(B.CHOICES)) {
+    if (!list.includes(s[k] ?? '')) { warn(`Default ${k} "${s[k]}" isn't one of: ${list.filter(Boolean).join(', ')}`); s[k] = list[0]; }
   }
   if (s.effort && m.info && !supportsEffort(m.info, s.effort)) {
-    problems.push(`${m.info.displayName} doesn't support effort "${s.effort}"`);
+    warn(`${m.info.displayName} doesn't support effort "${s.effort}"`);
     s.effort = '';
   }
   return { settings: s, problems };
 }
 
 async function warnDefaults() {
-  const { problems } = checkDefaults();
+  const { problems } = checkDefaults('claude');
   if (!problems.length) return;
   const pick = await vscode.window.showWarningMessage(`Claude Lite: ${problems.join('; ')}. Using the CLI default instead.`, 'Open Settings');
   if (pick) vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.claude-lite');
 }
 
-// ---------- CLI update check (check only; `claude update` itself installs, so it only runs when the user clicks) ----------
+// ---------- CLI update check (check only; `<cli> update` itself installs, so it only runs when the user clicks) ----------
 
-function claudeCmd(cliArgs) {
-  return cfg().get('useWsl')
-    ? ['wsl.exe', ['--', 'bash', '-lc', 'exec claude "$@"', 'claude', ...cliArgs]]
-    : [cfg().get('claudePath') || 'claude', cliArgs];
+const NPM_PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex' };
+
+async function installedVersion(bin) {
+  const { err, out } = await runCli(bin, ['--version']);
+  const v = /\d+\.\d+\.\d+/.exec(out);
+  if (v) return v[0];
+  throw err || new Error(`unexpected output: ${out}`);
 }
 
-function installedVersion() {
-  const [cmd, args] = claudeCmd(['--version']);
-  return new Promise((resolve, reject) => cp.execFile(cmd, args, { windowsHide: true, timeout: 30_000 }, (err, out) => {
-    const v = /\d+\.\d+\.\d+/.exec(out || '');
-    if (v) resolve(v[0]); else reject(err || new Error(`unexpected output: ${out}`));
-  }));
-}
-
-// The CLI's update channel ("latest" or "stable"); only readable from the Windows-side settings file.
-function updateChannel() {
-  if (cfg().get('useWsl')) return 'latest';
+// Claude's update channel ("latest" or "stable") is only readable from the Windows-side settings file.
+function updateChannel(bin) {
+  if (bin !== 'claude' || cfg().get('useWsl')) return 'latest';
   try {
     const ch = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8')).autoUpdatesChannel;
     return ch === 'stable' ? 'stable' : 'latest';
   } catch { return 'latest'; }
 }
 
-function publishedVersion(channel) {
+function publishedVersion(bin, channel) {
   return new Promise((resolve, reject) => {
-    const req = https.get('https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags', { timeout: 15_000 }, res => {
+    const req = https.get(`https://registry.npmjs.org/-/package/${NPM_PACKAGES[bin]}/dist-tags`, { timeout: 15_000 }, res => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', d => body += d);
@@ -590,61 +476,56 @@ const olderThan = (a, b) => {
   return false;
 };
 
-async function checkForUpdate() {
+function runUpdate(bin) {
+  let c = cliCmd(bin, ['update']);
+  // Codex only knows it was installed by npm (and so how to update) when started through the npm shim.
+  if (bin === 'codex' && process.platform === 'win32' && !cfg().get('useWsl')) c = { cmd: 'cmd.exe', args: ['/k', cfg().get('codexPath') || bin, 'update'] };
+  vscode.window.createTerminal({ name: `${bin} update`, shellPath: c.cmd, shellArgs: c.args }).show();
+}
+
+async function checkForUpdate(bin) {
   if (!cfg().get('checkForUpdates')) return;
-  const channel = updateChannel();
+  const channel = updateChannel(bin);
   let have, want;
   try {
-    [have, want] = await Promise.all([installedVersion(), publishedVersion(channel)]);
+    [have, want] = await Promise.all([installedVersion(bin), publishedVersion(bin, channel)]);
   } catch (e) {
-    console.warn(`Claude Lite: update check failed - ${e.message}`);
+    console.warn(`Claude Lite: ${bin} update check failed - ${e.message}`); // also the case when that CLI is not installed
     return;
   }
   if (!olderThan(have, want)) return;
   const pick = await vscode.window.showWarningMessage(
-    `Claude Lite: Claude Code ${have} is out of date (${channel}: ${want}).`, 'Run claude update', 'Disable Check');
-  if (pick === 'Run claude update') {
-    const [cmd, args] = claudeCmd(['update']);
-    const term = vscode.window.createTerminal({ name: 'claude update', shellPath: cmd, shellArgs: args });
-    term.show();
-  } else if (pick === 'Disable Check') {
-    cfg().update('checkForUpdates', false, vscode.ConfigurationTarget.Global);
-  }
+    `Claude Lite: ${PROVIDERS[bin].label} CLI ${have} is out of date (${channel}: ${want}).`, `Run ${bin} update`, 'Disable Check');
+  if (pick === 'Disable Check') cfg().update('checkForUpdates', false, vscode.ConfigurationTarget.Global);
+  else if (pick) runUpdate(bin);
 }
 
 // ---------- login (checked before the model list; the login itself runs in a terminal) ----------
 
-// true / false from `claude auth status` (JSON on stdout even when it exits non-zero); null = can't tell.
-function loggedIn() {
-  const [cmd, args] = claudeCmd(['auth', 'status']);
-  return new Promise(resolve => cp.execFile(cmd, args, { windowsHide: true, timeout: 30_000 }, (err, out) => {
-    try { const j = JSON.parse(out); resolve(typeof j.loggedIn === 'boolean' ? j.loggedIn : null); }
-    catch { resolve(null); }
-  }));
-}
+let loginTerm, loginProvider, loginPrompt = false;
 
-let loginTerm, loginPrompt = false;
-
-function runLogin() {
+function runLogin(provider = 'claude') {
   if (loginTerm && loginTerm.exitStatus === undefined) return loginTerm.show();
-  const [cmd, args] = claudeCmd(['auth', 'login']);
-  loginTerm = vscode.window.createTerminal({ name: 'claude login', shellPath: cmd, shellArgs: args });
+  const c = cliCmd(provider, PROVIDERS[provider].loginArgs);
+  loginProvider = provider;
+  loginTerm = vscode.window.createTerminal({ name: `${provider} login`, shellPath: c.cmd, shellArgs: c.args });
   loginTerm.show();
 }
 
-async function offerLogin() {
+async function offerLogin(provider) {
   if (loginPrompt) return;
   loginPrompt = true;
   try {
-    const pick = await vscode.window.showWarningMessage('Claude Lite: not logged in to Claude.', 'Log in');
-    if (pick) runLogin();
+    const pick = await vscode.window.showWarningMessage(`Claude Lite: not logged in to ${PROVIDERS[provider].label}.`, 'Log in');
+    if (pick) runLogin(provider);
   } finally { loginPrompt = false; }
 }
 
-// ---------- 5h / weekly usage (account-wide, so it lives in the status bar) ----------
+// ---------- plan usage (account-wide per provider, so it lives in the status bar) ----------
 
-let usageItem, globalState, lastUsage;
-const planHot = () => [lastUsage?.five_hour, lastUsage?.seven_day].some(w => w && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()) && w.utilization >= 0.95);
+// provider -> [{ k: '5h', pct: 0-100 | null, resetsAt: epoch seconds }] as reported by its backend
+let usageItem, globalState, lastUsage = {};
+const planHot = provider => (lastUsage[provider] || []).some(w => w.pct >= 95 && !(w.resetsAt && w.resetsAt * 1000 <= Date.now()));
 
 function relIn(resetsAt) {
   const m = Math.max(0, Math.round((resetsAt * 1000 - Date.now()) / 60000));
@@ -652,21 +533,32 @@ function relIn(resetsAt) {
   return d ? `${d}d ${h}h` : h ? `${h}h ${m % 60}m` : `${m}m`;
 }
 
-// Re-renders the usage everywhere (status bar + every chat tab). Called on new data and every minute.
-function showUsage(w) {
-  if (w) lastUsage = w;
-  if (!lastUsage || !usageItem) return;
-  const parts = [['5h', lastUsage.five_hour], ['7d', lastUsage.seven_day]].map(([k, x]) =>
-    !x ? `(? / ${k})` :
-    x.resetsAt && x.resetsAt * 1000 <= Date.now() ? `0% (reset / ${k})` :
-    `${Math.round(x.utilization * 100)}% (${x.resetsAt ? relIn(x.resetsAt) : '?'} / ${k})`);
-  const text = parts.join(' | ');
-  const at = x => (x?.resetsAt ? new Date(x.resetsAt * 1000).toLocaleString() : '?');
-  const title = `Claude plan usage (updated after each turn)\n5-hour window resets ${at(lastUsage.five_hour)}\nWeekly window resets ${at(lastUsage.seven_day)}`;
-  usageItem.text = text;
-  usageItem.tooltip = title;
+function usageText(provider) {
+  const ws = lastUsage[provider];
+  if (!ws?.length) return null;
+  const at = w => (w.resetsAt ? new Date(w.resetsAt * 1000).toLocaleString() : '?');
+  return {
+    text: ws.map(w => w.pct == null ? `(? / ${w.k})`
+      : w.resetsAt && w.resetsAt * 1000 <= Date.now() ? `0% (reset / ${w.k})`
+      : `${Math.round(w.pct)}% (${w.resetsAt ? relIn(w.resetsAt) : '?'} / ${w.k})`).join(' | '),
+    title: `${PROVIDERS[provider].label} plan usage (updated after each turn)\n${ws.map(w => `${w.k} window resets ${at(w)}`).join('\n')}`,
+  };
+}
+
+// Status bar: the usage of the active chat's provider.
+function showStatusUsage() {
+  const u = usageText(ChatSession.active?.chat.provider || cfg().get('provider')) || usageText('claude');
+  if (!u || !usageItem) return usageItem?.hide();
+  usageItem.text = u.text;
+  usageItem.tooltip = u.title;
   usageItem.show();
-  for (const s of ChatSession.sessions.values()) s.post({ type: 'rate', text, title });
+}
+
+// Re-renders usage in the chats of a provider (all if none given) and in the status bar. Called on new data and every minute.
+function showUsage(provider, windows) {
+  if (windows) { lastUsage[provider] = windows; globalState?.update('usage2', lastUsage); }
+  for (const s of ChatSession.sessions.values()) if (!provider || s.chat.provider === provider) s.showRate();
+  showStatusUsage();
 }
 
 // ---------- a chat tab bound to one claude process ----------
@@ -693,12 +585,12 @@ class ChatSession {
     this.chat = chat;
     this.panel = panel;
     panel.iconPath = vscode.Uri.file(path.join(__dirname, 'icon.png'));
-    this.proc = null;
-    chat.applied ??= { ...chat.settings }; // what the claude process has: its start values, then each change the CLI confirmed
-    if (!CHOICES.permissionMode.includes(chat.settings.permissionMode)) chat.settings.permissionMode = chat.applied.permissionMode = CHOICES.permissionMode[0]; // e.g. the removed 'manual'
+    this.be = null; // the backend (claude.js / codex.js) while its process runs
+    chat.provider ??= 'claude';
+    chat.applied ??= { ...chat.settings }; // what the process has: its start values, then each change the backend confirmed
+    if (!this.B.CHOICES.permissionMode.includes(chat.settings.permissionMode)) chat.settings.permissionMode = chat.applied.permissionMode = this.B.CHOICES.permissionMode[0]; // e.g. the removed 'manual'
     if (chat.cache) { chat.caches = { [chat.cache.model ?? chat.settings.model ?? '']: { ttl: chat.cache.ttl, until: chat.cache.until } }; delete chat.cache; } // chats saved with a single cache
-    this.liveReqs = new Map(); // request_id -> { key, value } of setting changes sent to the running process, awaiting the CLI's answer
-    this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started
+    this.appliedCacheRev = null; // cacheTtl / autoCompactPercent in force when the process started (Claude)
     this.busy = false;
     this.awFile = path.join(os.tmpdir(), `claude-lite-ctx-${chat.id}.txt`); // context usage for the agent (autowork on)
     this.awCompacting = false; // our /compact is running; its result triggers the continue message
@@ -710,7 +602,7 @@ class ChatSession {
     this.tools = new Map(); // tool_use_id -> { idx, block }
     this.running = new Map(); // tool_use_id -> status label, for tools of the current turn without a result yet
     this.bg = []; // background tasks the CLI reports as running (it starts a new turn by itself when one finishes)
-    this.asks = new Map(); // request_id -> pending can_use_tool request, waiting for the user's answer
+    this.asks = new Map(); // request id -> { title, detail, canAlways } of a permission card waiting for the user's answer
     this.renderTimers = new Map();
     this.renderSeq = new Map(); // idx -> latest render request, so a slow older render can't overwrite a newer one
     this.disposed = false;
@@ -728,6 +620,9 @@ class ChatSession {
     });
     if (panel.active || !ChatSession.active) ChatSession.active = this; // restored background tabs don't take over
   }
+
+  get B() { return providerOf(this.chat); }
+  hasConversation() { return !!(this.chat.sessionId || this.chat.forkFrom); }
 
   post(m) { if (!this.disposed) this.panel.webview.postMessage(m); }
   // Status line, left: what the agent is doing. Nothing else goes there. The timer on the right runs while busy;
@@ -766,13 +661,14 @@ class ChatSession {
     switch (m.type) {
       case 'ready': {
         const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx })));
-        this.post({ type: 'init', chatId: this.chat.id, settings: this.chat.settings, options: OPTIONS, messages, busy: this.busy, autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
+        this.post({ type: 'init', chatId: this.chat.id, provider: this.chat.provider, label: this.B.label, caps: this.B.caps, locked: this.chat.messages.length > 0, settings: this.chat.settings, options: optionsOf(this.B), messages, busy: this.busy, autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
         this.postAgent();
         this.syncPending();
         this.postContext();
         this.postCache();
-        showUsage();
+        this.showRate();
         postModels(this);
+        ensureModels(this.chat.provider);
         break;
       }
       case 'archive': // close first: an open tab would re-save the chat
@@ -780,11 +676,12 @@ class ChatSession {
         moveChat(this.chat.id, chatsDir(), archiveDir());
         break;
       case 'pickChat': vscode.commands.executeCommand('claudeLite.openChat'); break;
-      case 'refreshModels': fetchModels(); break;
+      case 'refreshModels': fetchModels(this.chat.provider); break;
+      case 'provider': this.setProvider(m.value); break;
       case 'restart':
         if (this.busy) { this.note('Stop the current turn before restarting'); break; }
         this.kill(); // the next message starts a fresh process (resuming the session) with the current settings
-        this.note(this.proc === null ? 'Restarted - the next message starts a fresh process' : '');
+        this.note('Restarted - the next message starts a fresh process');
         break;
       case 'toggleAutowork': // global setting: onDidChangeConfiguration updates every chat
         await cfg().update('autowork', !this.awOn(), vscode.ConfigurationTarget.Global); break;
@@ -796,9 +693,9 @@ class ChatSession {
       case 'fork': this.fork(m.idx); break;
       case 'setting': this.applySetting(m.key, m.value); break;
       case 'customModel': {
-        const v = await vscode.window.showInputBox({ prompt: 'Model alias or full ID', value: this.chat.settings.model || '', placeHolder: 'e.g. claude-opus-5-5 or opus[1m]' });
+        const v = await vscode.window.showInputBox({ prompt: 'Model alias or full ID', value: this.chat.settings.model || '', placeHolder: this.chat.provider === 'claude' ? 'e.g. claude-opus-5-5 or opus[1m]' : 'e.g. gpt-5.6-luna' });
         if (v === undefined) break;
-        const m = normalizeModel(v);
+        const m = normalizeModel(this.B.models, v);
         this.post({ type: 'setting', key: 'model', value: m.value });
         this.applySetting('model', m.value);
         if (m.ok === false) this.note(`Warning: "${m.value}" isn't in the CLI's model list - the next message may fail`);
@@ -820,32 +717,39 @@ class ChatSession {
     }
   }
 
+  // Switching provider is only possible while the chat is empty: a session / thread belongs to one CLI.
+  setProvider(p) {
+    const c = this.chat;
+    if (!(p in PROVIDERS) || p === c.provider) return;
+    if (c.messages.length || this.busy) { this.note('A chat keeps its provider - open a new chat to use the other one'); return this.onMessage({ type: 'ready' }); }
+    this.kill();
+    c.provider = p;
+    c.settings = checkDefaults(p).settings;
+    c.applied = { ...c.settings };
+    cfg().update('provider', p, vscode.ConfigurationTarget.Global); // new chats start with the last one used
+    this.onMessage({ type: 'ready' });
+  }
+
   applySetting(key, value) {
     if (this.chat.settings[key] === value) return;
     this.chat.settings[key] = value;
     this.live(key);
     const effortFix = key === 'model' ? this.checkEffort() : '';
     saveChat(this.chat);
-    this.note(effortFix || (this.proc && this.busy ? `${SETTINGS[key].name}: applies from the next request` : ''));
+    this.note(effortFix || (this.be && this.busy ? `${NAMES[key]}: applies from the next request` : ''));
     if (key === 'model') this.postCache();
   }
 
-  // Sends a changed setting to the running process; chat.applied follows when the CLI confirms (see onLiveReply).
+  // Sends a changed setting to the running process; chat.applied follows when the backend confirms (settingReply).
   // Without a process nothing is needed: start() passes the current settings.
-  live(key) {
-    if (!this.proc) return;
-    const value = this.chat.settings[key] ?? '', id = `set_${crypto.randomUUID()}`;
-    this.liveReqs.set(id, { key, value });
-    this.proc.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request: SETTINGS[key].req(value) }) + '\n');
-  }
+  live(key) { this.be?.apply(key, this.chat.settings[key] ?? ''); }
 
   // No fallback: a refused change is reported and the dropdown goes back to what the process really has.
-  onLiveReply(id, error) {
-    const { key, value } = this.liveReqs.get(id), s = this.chat.settings, a = this.chat.applied;
-    this.liveReqs.delete(id);
+  settingReply(key, value, error) {
+    const s = this.chat.settings, a = this.chat.applied;
     if (!error) a[key] = value;
     else {
-      this.note(`Warning: ${SETTINGS[key].name} not applied: ${error}`);
+      this.note(`Warning: ${NAMES[key]} not applied: ${error}`);
       if ((s[key] ?? '') === value) { s[key] = a[key] ?? ''; this.post({ type: 'setting', key, value: s[key] }); }
     }
     saveChat(this.chat);
@@ -855,14 +759,14 @@ class ChatSession {
   // Changes that need a new process (model, effort, thinking and permissions are applied live); the Send button shows "Send + Restart" for them.
   syncPending() {
     const changes = [];
-    if (this.appliedCacheRev !== null && this.appliedCacheRev !== cacheEnvRev) changes.push('Cache TTL / auto-compact settings changed');
-    this.post({ type: 'pending', restart: !!this.proc && changes.length > 0, changes });
+    if (this.B.envRev !== undefined && this.appliedCacheRev !== null && this.appliedCacheRev !== this.B.envRev) changes.push('Cache TTL / auto-compact settings changed');
+    this.post({ type: 'pending', restart: !!this.be && changes.length > 0, changes });
     return changes.length > 0;
   }
 
   // Resets an effort level the chat's model doesn't support; returns a note for the status line, or ''.
   checkEffort() {
-    const { model, effort } = this.chat.settings, info = normalizeModel(model).info;
+    const { model, effort } = this.chat.settings, info = normalizeModel(this.B.models, model).info;
     if (!effort || !info || supportsEffort(info, effort)) return '';
     this.chat.settings.effort = '';
     this.post({ type: 'setting', key: 'effort', value: '' });
@@ -907,20 +811,14 @@ class ChatSession {
 
   setBusy(b) {
     this.busy = b;
-    if (b) { clearTimeout(this.idleTimer); this.idleTimer = null; } // a request is going out: the cache is renewed, re-armed by noteCache()
+    if (b) { clearTimeout(this.idleTimer); this.idleTimer = null; } // a request is going out: the cache is renewed, re-armed by cache()
     this.post({ type: 'busy', busy: b });
     clearInterval(this.ctxTimer);
-    // this.ctxTimer = b ? setInterval(() => this.requestContext(), 5000) : null; // refresh the context bar while a turn runs
-    if (b) {
-      this.requestContext();
-      this.ctxTimer = setInterval(() => this.requestContext(), 5000);
-    } else {
-      this.ctxTimer = null;
+    this.ctxTimer = null;
+    if (b) { // refresh the context bar while a turn runs
+      this.be?.requestContext();
+      this.ctxTimer = setInterval(() => this.be?.requestContext(), 5000);
     }
-  }
-
-  requestContext() {
-    this.proc?.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'ctx', request: { subtype: 'get_context_usage' } }) + '\n');
   }
 
   send(text) {
@@ -931,28 +829,35 @@ class ChatSession {
     if (slash?.[1] === 'btw') return slash[2] ? this.btw(slash[2]) : this.note('Usage: /btw <question>');
     if (slash?.[1] === 'fork') return this.fork();
     if (slash?.[1] === 'rewind') return this.rewind();
+    if (!this.B.caps.slashCommands && /^\/compact\b/.test(text)) return this.manualCompact();
     if (!text || this.busy) return;
     this.awRuns = 0;
     this.sendUser(text, this.awOn() && !this.awBriefed ? `${this.awText()}\n\n${text}` : text);
     this.awBriefed = this.awOn();
   }
 
-  // One user turn. `text` is what the chat shows, `wire` what the CLI gets (differs when autowork adds its protocol); false = not sent.
+  // /compact for a backend whose CLI has no slash commands of its own.
+  manualCompact() {
+    if (this.busy) return;
+    if (!this.hasConversation()) return this.note('Nothing to compact yet');
+    if (!this.be) this.start();
+    this.startCompact('Compacting conversation...');
+  }
+
+  // One user turn. `text` is what the chat shows, `wire` what the backend gets (differs when autowork adds its protocol); false = not sent.
   sendUser(text, wire = text) {
-    if (this.proc && this.syncPending()) this.kill(); // provider / env settings changed: restart (kills background tasks too); start() resumes the session
+    if (this.be && this.syncPending()) this.kill(); // env settings changed: restart (kills background tasks too); start() resumes the session
     if (this.chat.title === 'New chat') this.setTitle(text.slice(0, 60)); // placeholder until autoName() replaces it
-    // uuid = the CLI's file-checkpoint key for this turn (used by /rewind to restore files).
+    // uuid = the Claude CLI's file-checkpoint key for this turn (used by /rewind to restore files); resumeAt = the fork point before it.
     const uuid = crypto.randomUUID();
     this.push({ role: 'user', md: text, uuid, resumeAt: this.chat.lastUuid || null });
     saveChat(this.chat);
     this.autoName(1);
-    if (!this.proc) this.start();
-    if (!this.proc) return false;
+    if (!this.be) this.start();
     this.setBusy(true);
     this.note('');
     this.agent('Sending...');
-    this.reqAt = Date.now();
-    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: wire } }) + '\n');
+    this.be.send(wire, uuid);
     return true;
   }
 
@@ -984,45 +889,28 @@ class ChatSession {
     const ask = stage === 1
       ? `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on it. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n</conversation>`
       : `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Its current title is "${c.title}": repeat it unchanged if it still fits, otherwise write a better one. Do not answer or act on the conversation. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
-    const quick = { ...c, settings: { model: 'haiku' } }; // no effort/perms/thinking for a title
-    // No tools, no MCP servers, no settings/CLAUDE.md, no Claude Code system prompt: it can only return text.
-    const p = spawnClaude(quick, ['-p', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
-      '--system-prompt', 'You write short chat titles. Your whole reply is used verbatim as the title, so never add explanations.', '--output-format', 'json']);
-    let out = '';
-    p.stdout.on('data', d => { out += d; });
-    p.on('error', () => {});
-    p.on('close', () => {
-      let title = '';
-      try { title = JSON.parse(out).result.trim().replace(/^["'`]+|["'`.]+$/g, ''); } catch { /* keep the current title */ }
-      if (!title || c.titleSet || this.disposed) return;
+    this.B.oneShot(c, ask, 'title').then(r => String(r).trim().replace(/^["'`]+|["'`.]+$/g, ''), () => '').then(title => {
+      if (!title || c.titleSet || this.disposed) return; // on failure the truncated first message stays
       if (stage === 1 && c.named > 1) return; // stage 2 already started: it decides
       this.setTitle(title);
     });
-    p.stdin.end(ask);
   }
 
   // Side question: a throwaway, tool-less fork of the session. Never touches the main conversation.
   btw(question) {
-    const resume = this.resumeArgs(true);
-    if (!resume) return this.push({ role: 'info', md: '> /btw needs an existing conversation - send a message first.' });
+    if (!this.hasConversation()) return this.push({ role: 'info', md: '> /btw needs an existing conversation - send a message first.' });
     const head = `**btw:** ${question}`, msg = { role: 'btw', md: `${head}\n\n_Thinking..._` };
     this.push(msg);
-    const p = spawnClaude(this.chat, ['-p', ...resume, '--no-session-persistence', '--tools', '', '--output-format', 'json']);
-    let out = '', err = '';
-    p.stdout.on('data', d => { out += d; });
-    p.stderr.on('data', d => { err = (err + d).slice(-2000); });
-    p.on('error', e => { err = e.message; });
-    p.on('close', () => {
-      // Found by identity: a /rewind meanwhile may have removed it or shifted the indexes.
-      const idx = this.chat.messages.indexOf(msg);
-      if (idx < 0 || this.disposed) return;
-      let answer;
-      try { answer = JSON.parse(out).result; } catch { answer = `/btw failed\n\n${fence('', (err || out).trim() || '(no output)')}`; }
-      msg.md = `${head}\n\n${answer}`;
-      this.upsert(idx);
-      saveChat(this.chat);
-    });
-    p.stdin.end(`(Side question - answer briefly from the conversation so far; do not use tools.)\n\n${question}`);
+    this.B.oneShot(this.chat, `(Side question - answer briefly from the conversation so far; do not use tools.)\n\n${question}`, 'btw')
+      .catch(e => `/btw failed\n\n${fence('', e.message)}`)
+      .then(answer => {
+        // Found by identity: a /rewind meanwhile may have removed it or shifted the indexes.
+        const idx = this.chat.messages.indexOf(msg);
+        if (idx < 0 || this.disposed) return;
+        msg.md = `${head}\n\n${answer}`;
+        this.upsert(idx);
+        saveChat(this.chat);
+      });
   }
 
   // Rewind: drop a user message and everything after it. The CLI session is resumed (as a fork) only up to the
@@ -1036,24 +924,19 @@ class ChatSession {
       label: m.md.replace(/\s+/g, ' ').slice(0, 80),
       description: m.resumeAt === undefined ? 'cannot rewind (saved before /rewind support)' : '',
       idx,
-    })), { placeHolder: 'Rewind the conversation and Claude\'s file edits (Edit/Write) to just before this message' });
+    })), { placeHolder: 'Rewind the conversation (and file edits, where supported) to just before this message' });
     if (!pick || this.busy) return;
     const target = this.chat.messages[pick.idx];
     if (target?.role !== 'user' || target.rewound) return;
     if (target.resumeAt === undefined) return this.note('This message predates /rewind support');
     this.kill();
     const sid = this.chat.sessionId || this.chat.forkFrom;
-    let files = 'Files were not restored (message saved before file rewind support).';
-    if (target.uuid && sid) {
+    let files = this.B.caps.rewindFiles ? 'Files were not restored (message saved before file rewind support).' : `Files were not restored (${this.B.label} has no file checkpoints).`;
+    if (this.B.caps.rewindFiles && target.uuid && sid) {
       this.note('Restoring files...');
       this.restoring = true; // Stop is ignored meanwhile: unlocking the UI here would allow sending mid-rewind
       this.setBusy(true);
-      try {
-        const r = await controlRequest(this.chat, ['--resume', sid], { subtype: 'rewind_files', user_message_id: target.uuid });
-        files = r.error ? `Warning: files partly restored: ${r.error}` : 'Files edited since then were restored.';
-      } catch (e) {
-        files = `Warning: files were not restored: ${e.message}`;
-      }
+      files = await this.B.restoreFiles(this.chat, target, sid);
       this.restoring = false;
       this.setBusy(false);
       this.note('');
@@ -1079,10 +962,10 @@ class ChatSession {
     if (this.busy) return this.note('Wait for the current turn to finish before forking');
     const c = this.chat, target = c.messages[at];
     if (at !== undefined && (target?.role !== 'user' || target.resumeAt === undefined)) return this.note('Cannot fork from this message');
-    if (at === undefined && !this.resumeArgs()) return this.push({ role: 'info', md: '> /fork needs an existing conversation - send a message first.' });
+    if (at === undefined && !this.hasConversation()) return this.push({ role: 'info', md: '> /fork needs an existing conversation - send a message first.' });
     saveChat(c);
     const sid = c.sessionId || c.forkFrom;
-    const f = Object.assign(newChat(), {
+    const f = Object.assign(newChat(c.provider), {
       title: `Fork: ${c.title}`.slice(0, 70),
       titleSet: true,
       cwd: c.cwd,
@@ -1098,76 +981,58 @@ class ChatSession {
     ChatSession.open(f);
   }
 
-  // Where this chat's conversation continues from: its own session, or (before its first turn) the session it was
-  // forked/rewound from, up to resumeAt. null = new conversation. fork=true never writes to an existing session.
-  resumeArgs(fork = false) {
-    const c = this.chat;
-    if (c.sessionId) return ['--resume', c.sessionId, ...(fork ? ['--fork-session'] : [])];
-    if (!c.forkFrom) return null;
-    return ['--resume', c.forkFrom, '--fork-session', ...(c.resumeAt ? ['--resume-session-at', c.resumeAt] : [])];
-  }
-
   start() {
     this.chat.applied = { ...this.chat.settings };
-    this.appliedCacheRev = cacheEnvRev;
-    // stdio: permission prompts arrive as can_use_tool requests (see askPermission). --allow-dangerously-skip-permissions
-    // only makes a live switch to bypass possible; it does not enable bypass.
-    const extra = (cfg().get('extraPrompt') || '').trim();
-    const p = spawnClaude(this.chat, [...STREAM_ARGS, '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--allow-dangerously-skip-permissions', '--disallowed-tools', 'AskUserQuestion', ...(extra ? ['--append-system-prompt', extra] : []), ...(this.resumeArgs() || [])]);
-    this.proc = p;
+    this.appliedCacheRev = this.B.envRev;
+    this.be = new this.B(this);
     this.syncPending();
-    const cmd = cfg().get('useWsl') ? 'wsl.exe' : cfg().get('claudePath') || 'claude';
-    let errTail = '';
-    onJsonLines(p.stdout, ev => { try { this.handle(ev); } catch (e) { console.error('[claude-lite]', e); } });
-    p.stderr.on('data', d => { errTail = (errTail + d).slice(-3000); });
-    p.on('error', err => {
-      if (this.proc !== p) return;
-      this.proc = null;
-      this.syncPending();
-      this.push({ role: 'info', md: `> **Error:** Failed to start \`${cmd}\`: ${err.message}` });
-      this.agent(`Error: failed to start ${cmd}`);
-      this.setBusy(false);
-    });
-    // 'close' (not 'exit'): fires only after stdout is drained, so a final result event is handled first.
-    p.on('close', code => {
-      if (this.proc !== p) return; // intentional kill
-      this.proc = null;
-      this.bg = [];
-      this.liveReqs.clear();
-      this.clearAsks();
-      this.syncPending();
-      this.awCompacting = false;
-      if (this.busy) {
-        this.push({ role: 'info', md: `> **Error:** claude exited (code ${code})\n\n${fence('', errTail.trim() || '(no stderr)')}` });
-        this.agent(`Error: claude exited (code ${code})`);
-        this.setBusy(false);
-        saveChat(this.chat);
-      }
-    });
+    this.be.start();
+  }
+
+  // The backend's process ended (code) or never started (startError). Ignored after an intentional kill().
+  onExit(be, code, errTail, startError) {
+    if (this.be !== be) return;
+    this.be = null;
+    this.bg = [];
+    this.clearAsks();
+    this.syncPending();
+    this.awCompacting = false;
+    const label = this.B.label;
+    if (startError) this.fail(null, `Failed to start ${label}: ${startError}`);
+    else if (this.busy) this.fail(null, `${label} exited (code ${code})\n\n${fence('', errTail.trim() || '(no stderr)')}`, `${label} exited (code ${code})`);
+  }
+
+  // The backend gave up on a turn or its thread: say so, stop the process, unlock the UI. (be = the reporter, ignored if no longer current.)
+  fail(be, text, status = text.split('\n')[0]) {
+    if (be && this.be !== be) return;
+    if (be) this.kill();
+    this.push({ role: 'info', md: `> **Error:** ${text}` });
+    this.agent(`Error: ${status}`);
+    this.setBusy(false);
+    saveChat(this.chat);
   }
 
   kill() {
-    const p = this.proc;
-    this.proc = null;
+    const be = this.be;
+    this.be = null;
     clearTimeout(this.idleTimer); this.idleTimer = null; this.idleCompacting = false;
     this.awCompacting = false;
     this.bg = [];
     this.running.clear();
-    this.liveReqs.clear();
     this.clearAsks();
-    if (p) try { p.kill(); } catch { /* already gone */ }
+    be?.kill();
     this.syncPending();
   }
 
   stop() {
     if (!this.busy || this.restoring) return;
-    if (!this.proc) return this.setBusy(false); // nothing left to interrupt - never leave the UI locked
+    if (!this.be) return this.setBusy(false); // nothing left to interrupt - never leave the UI locked
     this.interrupted = true;
     this.agent('Stopping...');
-    this.proc.stdin.write(JSON.stringify({ type: 'control_request', request_id: `int_${Date.now()}`, request: { subtype: 'interrupt' } }) + '\n');
-    const p = this.proc;
+    this.be.interrupt();
+    const be = this.be;
     setTimeout(() => { // hard fallback if the interrupt is ignored
-      if (this.busy && this.proc === p) {
+      if (this.busy && this.be === be) {
         this.kill();
         this.interrupted = false;
         this.push({ role: 'info', md: '> Stopped' });
@@ -1178,130 +1043,99 @@ class ChatSession {
     }, 3000);
   }
 
-  handle(ev) {
-    if (ev.parent_tool_use_id) return this.onSubagent(ev); // status line only - keep the main transcript clean
-    // The CLI also starts turns by itself (when a background task finishes): show those as running too.
-    if (!this.busy && !this.restoring && (ev.type === 'stream_event' || ev.type === 'assistant' || (ev.type === 'system' && ev.subtype === 'init'))) {
-      this.setBusy(true);
-      this.agent(this.resumeNote ? `${this.resumeNote} - Claude is continuing...` : 'Claude is continuing on its own...');
-      this.resumeNote = '';
-    }
-    switch (ev.type) {
-      case 'system':
-        if (ev.subtype === 'init') { this.chat.sessionId = ev.session_id; this.agent('Waiting for Claude...'); }
-        else if (ev.subtype === 'status') this.agent(ev.status === 'compacting' ? 'Compacting conversation...' : !ev.status || ev.status === 'requesting' ? 'Waiting for Claude...' : `${ev.status}...`);
-        else if (ev.subtype === 'compact_boundary') {
-          const m = ev.compact_metadata || {};
-          const pre = Number(m.pre_tokens) > 0 ? ` (was ${Math.round(m.pre_tokens / 1000)}k tokens)` : '';
-          this.push({ role: 'info', md: `> Context compacted${this.awCompacting ? ' by autowork' : this.idleCompacting ? ' while idle, before the prompt cache expired' : m.trigger === 'auto' ? ' automatically' : m.trigger === 'manual' ? ' (manual)' : ''}${pre}` });
-          this.awNudged = 0; // usage dropped: the nudges start over
-          for (const c of Object.values(this.chat.caches || {})) c.until = 0; // the old prefix is gone (for every model): cold until the next response
-          this.postCache();
-        }
-        else if (ev.subtype === 'api_retry') {
-          const why = ev.error_status ? `${ev.error_status} ${ev.error || ''}` : (ev.error || 'no response');
-          this.agent(`API error (${String(why).trim()}) - retry ${ev.attempt}/${ev.max_retries} in ${Math.round((ev.retry_delay_ms || 0) / 1000)}s - Stop to give up`);
-        }
-        else if (ev.subtype === 'background_tasks_changed') {
-          this.bg = ev.tasks || [];
-          if (!this.busy && this.bg.length) this.agent(`Idle | ${this.bgText()}`);
-        }
-        else if (ev.subtype === 'task_notification' && ev.summary) {
-          this.resumeNote = ev.summary; // shown when the turn it triggers starts
-          if (!this.busy) this.agent(ev.summary);
-        }
-        break;
-      case 'rate_limit_event': {
-        const w = ev.rate_limit_info?.unifiedWindows;
-        if (w) { globalState?.update('usage', w); showUsage(w); }
-        break;
-      }
-      case 'control_response': {
-        const { request_id: id, subtype, error } = ev.response || {};
-        if (id === 'ctx') this.onContextUsage(ev.response.response);
-        else if (this.liveReqs.has(id)) this.onLiveReply(id, subtype === 'success' ? '' : error || 'refused');
-        break;
-      }
-      case 'control_request':
-        if (ev.request?.subtype === 'can_use_tool') this.askPermission(ev);
-        break;
-      case 'control_cancel_request': this.dropAsk(ev.request_id); break;
-      case 'stream_event': this.onStream(ev.event); break;
-      case 'assistant':
-        if (ev.uuid) this.chat.lastUuid = ev.uuid;
-        this.onAssistant(ev.message);
-        break;
-      case 'user': this.onToolResults(ev.message); break;
-      case 'result':
-        try { this.onResult(ev); } finally { if (this.busy) this.setBusy(false); } // the turn is over no matter what
-        break;
-    }
+  // ---------- backend hooks: what claude.js / codex.js report (their events, normalized) ----------
+
+  onInit(id) { this.chat.sessionId = id; this.agent(`Waiting for ${this.B.label}...`); }
+  status(text) { this.agent(text); }
+
+  // A turn the backend started by itself (e.g. a Claude background task finished): show it as running.
+  turnBegin(note = '') {
+    if (this.busy || this.restoring) return;
+    this.setBusy(true);
+    this.agent(`${note ? note + ' - ' : ''}${this.B.label} is continuing${note ? '...' : ' on its own...'}`);
   }
 
-  onStream(e) {
-    switch (e.type) {
-      case 'message_start': this.reqAt ??= Date.now(); this.reqModel = this.chat.applied.model ?? ''; this.setUsage(e.message.usage); break; // turns the CLI starts itself have no earlier mark
-      case 'message_delta': this.setUsage(e.usage); break;
-      case 'content_block_start': {
-        const b = e.content_block;
-        if (b.type === 'text') { this.streamIdx = this.push({ role: 'assistant', md: '' }); this.agent('Writing response...'); }
-        else if (b.type === 'thinking') this.agent('Thinking...');
-        else if (b.type === 'tool_use') this.agent(`Preparing ${b.name}...`); // its input is still streaming
-        break;
-      }
-      case 'content_block_delta':
-        if (e.delta.type === 'text_delta' && this.streamIdx != null) {
-          this.chat.messages[this.streamIdx].md += e.delta.text;
-          this.scheduleUpsert(this.streamIdx);
-        }
-        break;
-    }
+  // Agent text: textStart() opens a message, textDelta() streams into it, textDone() has the final text.
+  textStart() { this.streamIdx = this.push({ role: 'assistant', md: '' }); this.agent('Writing response...'); }
+  textDelta(t) {
+    if (this.streamIdx == null) return;
+    this.chat.messages[this.streamIdx].md += t;
+    this.scheduleUpsert(this.streamIdx);
+  }
+  textDone(text) {
+    if (this.streamIdx == null) return void this.push({ role: 'assistant', md: text });
+    this.chat.messages[this.streamIdx].md = text;
+    this.chat.messages[this.streamIdx].ctx = this.ctxNow(); // includes this response now
+    this.upsert(this.streamIdx);
+    this.streamIdx = null;
   }
 
-  onAssistant(msg) {
-    for (const b of msg.content || []) {
-      if (b.type === 'text') {
-        if (this.streamIdx != null) {
-          this.chat.messages[this.streamIdx].md = b.text;
-          this.chat.messages[this.streamIdx].ctx = this.ctxNow(); // includes this response now
-          this.upsert(this.streamIdx);
-          this.streamIdx = null;
-        } else this.push({ role: 'assistant', md: b.text });
-      } else if (b.type === 'tool_use') {
-        const started = Date.now();
-        const file = b.input?.file_path || b.input?.notebook_path; // remembered for link resolution, see touchedFiles()
-        const i = b.input || {}, edit = i.old_string != null && i.new_string != null ? { old: String(i.old_string), new: String(i.new_string) } : null; // full text for "Open diff"
-        this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started), ...(file && { file }), ...(edit && { edit }) }), block: b, started });
-        this.running.set(b.id, toolLabel(b));
-      }
-    }
-    if ((msg.content || []).some(b => b.type === 'tool_use')) this.showRunning();
-    this.noteCache(msg.usage);
-    this.requestContext();
+  // Tool calls: b = { id, name, input } (the Claude tool_use shape; Codex items are mapped onto it).
+  toolStart(b) {
+    const started = Date.now();
+    const file = b.input?.file_path || b.input?.notebook_path; // remembered for link resolution, see touchedFiles()
+    const i = b.input || {}, edit = i.old_string != null && i.new_string != null ? { old: String(i.old_string), new: String(i.new_string) } : null; // full text for "Open diff"
+    this.tools.set(b.id, { idx: this.push({ role: 'tool', md: toolMd(b, null, false, started), ...(file && { file }), ...(edit && { edit }) }), block: b, started });
+    this.running.set(b.id, toolLabel(b));
+    this.showRunning();
   }
 
-  // Prompt cache: each request that reads or writes it renews the TTL, counted from when the request was SENT (user turn written,
-  // tool results received, or message_start as a fallback), not from the end of the response (that overestimates by the generation time).
-  // The CLI reports no expiry time; the TTL is the 5m/1h bucket of the latest cache write (reads alone keep the previous TTL).
-  noteCache(u) {
-    const sent = this.reqAt ?? Date.now();
-    this.reqAt = undefined;
-    if (!u || !(u.cache_read_input_tokens || u.cache_creation_input_tokens)) return;
-    const w = u.cache_creation || {};
-    const model = this.reqModel ?? this.chat.applied.model ?? '', caches = this.chat.caches ??= {}; // a prompt cache belongs to the one model that wrote it
-    const ttl = w.ephemeral_1h_input_tokens ? 3600e3 : w.ephemeral_5m_input_tokens ? 300e3 : caches[model]?.ttl;
-    if (!ttl) return;
-    caches[model] = { ttl, until: sent + ttl };
+  toolDone(id, text, isErr) {
+    const t = this.tools.get(id);
+    if (!t) return;
+    if (this.running.delete(id) && this.busy) this.showRunning();
+    this.chat.messages[t.idx].md = toolMd(t.block, text, isErr, t.started, Date.now());
+    this.upsert(t.idx);
+  }
+
+  // Subagent events only update the status line, e.g. 'Agent "Find tests": running Grep: describe'.
+  subagent(parentId, tool) {
+    const who = this.tools.get(parentId)?.block.input?.description || 'subagent';
+    this.agent(`Agent "${who}": ${tool ? 'running ' + toolLabel(tool) : 'thinking...'}`);
+  }
+
+  tasks(list) {
+    this.bg = list;
+    if (!this.busy && this.bg.length) this.agent(`Idle | ${this.bgText()}`);
+  }
+  idleStatus(text) { if (!this.busy) this.agent(text); }
+
+  compacted({ trigger, pre }) {
+    const how = this.awCompacting ? ' by autowork' : this.idleCompacting ? ' while idle, before the prompt cache expired' : trigger === 'auto' ? ' automatically' : trigger === 'manual' ? ' (manual)' : '';
+    this.push({ role: 'info', md: `> Context compacted${how}${pre > 0 ? ` (was ${Math.round(pre / 1000)}k tokens)` : ''}` });
+    this.awNudged = 0; // usage dropped: the nudges start over
+    for (const c of Object.values(this.chat.caches || {})) c.until = 0; // the old prefix is gone (for every model): cold until the next response
+    this.postCache();
+  }
+
+  // Prompt cache (Claude): the response renewed the cache of `model`, counted from when the request was sent.
+  cache(model, ttl, sent) {
+    (this.chat.caches ??= {})[model] = { ttl, until: sent + ttl };
     this.postCache();
     this.armIdleCompact(model, sent, ttl);
   }
 
-  // Idle compaction, same rule as the CLI's own (which only arms for attended entrypoints): shortly before a 1h cache goes cold,
+  // Context size: { used } while streaming (an estimate, only shown once a window is known), { used, window, model } = exact.
+  usage(u) {
+    const c = this.chat.context;
+    if (!c && !u.window) return;
+    this.chat.context = { ...c, ...u };
+    this.postContext();
+    if (u.window) saveChat(this.chat);
+  }
+
+  // Plan usage windows [{ k, pct, resetsAt }]; account-wide, so it is kept outside the chat.
+  rate(windows) { showUsage(this.chat.provider, windows); }
+  showRate() { const u = usageText(this.chat.provider); if (u) this.post({ type: 'rate', ...u }); }
+
+  // ---------- idle compaction (Claude) ----------
+
+  // Same rule as the CLI's own (which only arms for attended entrypoints): shortly before a 1h cache goes cold,
   // compact a big context while the cache still makes the summary request cheap. Fires at 0.9 x TTL after the last request was sent.
   armIdleCompact(model, sent, ttl) {
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    if (ttl !== 3600e3 || !this.proc || !cfg().get('idleCompact')) return;
+    if (ttl !== 3600e3 || !this.be || !cfg().get('idleCompact')) return;
     const at = sent + 0.9 * ttl;
     const until = sent + ttl;
     this.idleTimer = setTimeout(() => this.idleCompact(model, at, until), Math.max(0, at - Date.now()));
@@ -1312,20 +1146,20 @@ class ChatSession {
     const late = Date.now() - at, used = this.chat.context?.used || 0, min = Math.max(100000, Number(cfg().get('idleCompactMinTokens')) || 200000);
     // Safety checks; the first failing one wins. "late": the timer fired after a sleep/suspend, so the cache may be cold already
     // (compacting a cold context costs a full-price request) - the CLI uses the same 60 s limit.
-    const skip = !this.proc || this.disposed || !cfg().get('idleCompact') ? 'off'
+    const skip = !this.be || this.disposed || !cfg().get('idleCompact') ? 'off'
       : late > 60_000 ? `timer fired ${Math.round(late / 60000)} min late (computer asleep?), cache probably cold`
       : this.busy || this.asks.size || this.restoring ? 'busy'
       : model !== (this.chat.applied.model ?? '') ? 'model changed, the cache belongs to the old model (compacting on the new one is a full-price request)'
       : this.chat.caches?.[model]?.until !== until ? 'busy' // a newer request renewed the cache
       : used < min ? 'small'
-      : planHot() ? 'near the plan limit'
+      : planHot(this.chat.provider) ? 'near the plan limit'
       : null;
     if (skip) {
       if (skip.length > 10) this.note(`Idle compaction skipped: ${skip}`);
       return;
     }
     this.idleCompacting = true;
-    this.startTurn('Compacting while idle, before the prompt cache expires...', '/compact');
+    this.startCompact('Compacting while idle, before the prompt cache expires...');
   }
 
   // ---------- autowork (global toggle): the agent compacts itself at clean points and continues ----------
@@ -1355,7 +1189,7 @@ class ChatSession {
 
   writeAwUsage() {
     if (!this.awOn()) return;
-    const c = this.chat.context, hard = hardLimit();
+    const c = this.chat.context, hard = this.B.hardLimit();
     const text = `Context usage: ${c ? `${Math.round((100 * c.used) / c.window)}% (${c.used.toLocaleString('en-US')} of ${c.window.toLocaleString('en-US')} tokens)` : 'not known yet'}. `
       + `Reminders at ${awNudges().map(n => n + '%').join(', ') || 'none'}${hard ? `; the CLI force-compacts at ${hard}%` : ''}.\n`;
     if (text === this.awLast) return;
@@ -1366,21 +1200,21 @@ class ChatSession {
   // With every usage update while the agent works: once usage passes the next nudge percentage, send a reminder. It is a user
   // turn, which the CLI delivers between tool calls (no interrupt).
   awCheck() {
-    if (!this.awOn() || !this.busy || !this.proc || this.awCompacting || this.interrupted || !this.chat.context?.window) return;
+    if (!this.awOn() || !this.busy || !this.be || this.awCompacting || this.interrupted || !this.chat.context?.window) return;
     const { used, window } = this.chat.context, p = (100 * used) / window, nudges = awNudges(), due = nudges.filter(n => p >= n).length;
     if (due <= this.awNudged) return;
     this.awNudged = due;
-    const hard = hardLimit();
+    const hard = this.B.hardLimit();
     const text = `AUTOWORK: context is at ${Math.round(p)}%${hard ? ` (the CLI force-compacts at ${hard}%)` : ''}. If work is left, finish the current step, write a short handoff and end your message with ${AW_MARKER} on its own last line. If you are done, just finish normally.`;
     this.push({ role: 'info', md: `> Autowork reminder ${due}/${nudges.length} sent to the agent:\n>\n> ${text}` });
-    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: text } }) + '\n');
+    this.be.nudge(text);
   }
 
   // After every result: finish our compaction -> continue, or look for the marker -> compact.
   autoworkNext(interrupted, failed) {
     const compacting = this.awCompacting, max = Number(cfg().get('autoworkMaxRounds')) || 10;
     this.awCompacting = false;
-    if (!this.awOn() || interrupted || failed || !this.proc || this.disposed || this.restoring) return;
+    if (!this.awOn() || interrupted || failed || !this.be || this.disposed || this.restoring) return;
     const ask = this.chat.messages.findLast(m => m.role === 'user' && !m.rewound)?.md.slice(0, 2000) ?? ''; // the task: the user's last message
     if (compacting) {
       this.push({ role: 'info', md: `> Autowork: continuing (${this.awRuns}/${max})` });
@@ -1392,10 +1226,10 @@ class ChatSession {
     last.md = last.md.slice(0, m.index).trimEnd(); // the marker is protocol, not content
     this.upsert(idx);
     if (this.awRuns >= max) return this.push({ role: 'info', md: `> Autowork: ${max} compact + continue rounds without a message from you, stopping (send a message to go on)` });
-    if (planHot()) return this.push({ role: 'info', md: '> Autowork: near the plan limit, not continuing' });
+    if (planHot(this.chat.provider)) return this.push({ role: 'info', md: '> Autowork: near the plan limit, not continuing' });
     this.awRuns++;
     this.awCompacting = true;
-    this.startTurn('Autowork: compacting...', `/compact Keep what is done, what is next, key files and decisions, and the user's last message: ${ask}`);
+    this.startCompact('Autowork: compacting...', `Keep what is done, what is next, key files and decisions, and the user's last message: ${ask}`);
   }
 
   // The global toggle or its settings changed: tell the page, and keep the usage file in step.
@@ -1411,8 +1245,13 @@ class ChatSession {
   startTurn(status, content) {
     this.setBusy(true);
     this.agent(status);
-    this.reqAt = Date.now();
-    this.proc.stdin.write(JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content } }) + '\n');
+    this.be.send(content);
+  }
+
+  startCompact(status, prompt = '') {
+    this.setBusy(true);
+    this.agent(status);
+    this.be.compact(prompt);
   }
 
   // Durations (the webview clock can differ), null = unknown: the selected model's cache, and the longest-lived cache of any other
@@ -1429,14 +1268,6 @@ class ChatSession {
     this.agent(!l.length ? 'Waiting for Claude...' : l.length === 1 ? `Running ${l[0]}` : `Running ${l.length} tools: ${l.join(', ')}`);
   }
 
-  // Subagent events only update the status line, e.g. 'Agent "Find tests": running Grep: describe'.
-  onSubagent(ev) {
-    if (ev.type !== 'assistant') return;
-    const who = this.tools.get(ev.parent_tool_use_id)?.block.input?.description || 'subagent';
-    const tool = (ev.message.content || []).filter(b => b.type === 'tool_use').pop();
-    this.agent(`Agent "${who}": ${tool ? 'running ' + toolLabel(tool) : 'thinking...'}`);
-  }
-
   bgText() {
     const n = this.bg.length;
     // The fixed sentence comes first so it stays visible on the one-line status; the (possibly very long) task commands follow, shortened in the middle. Click the line to see everything.
@@ -1444,69 +1275,49 @@ class ChatSession {
     return `${n} background task${n > 1 ? 's' : ''} running, Claude continues when ${n > 1 ? 'they finish' : 'it finishes'}: ${this.bg.map(t => mid(t.description || t.task_type)).join(' | ')}`;
   }
 
-  onToolResults(msg) {
-    if (!Array.isArray(msg.content)) return;
-    this.reqAt = Date.now(); // the CLI sends the next request right after the tool results
-    for (const b of msg.content) {
-      const t = b.type === 'tool_result' && this.tools.get(b.tool_use_id);
-      if (!t) continue;
-      if (this.running.delete(b.tool_use_id) && this.busy) this.showRunning();
-      this.chat.messages[t.idx].md = toolMd(t.block, resultText(b.content), b.is_error, t.started, Date.now());
-      this.upsert(t.idx);
-    }
+  // A turn ended: { interrupted, failed, label, error, turns, ms } (turns: Claude only).
+  result(r) {
+    try {
+      this.idleCompacting = false;
+      const interrupted = this.interrupted || !!r.interrupted, failed = !interrupted && !!r.failed;
+      if (interrupted) {
+        this.interrupted = false;
+        this.push({ role: 'info', md: '> Interrupted' });
+      } else if (failed) {
+        this.push({ role: 'info', md: `> **Error:** ${r.error}` });
+      }
+      this.clearAsks();
+      this.agent(interrupted ? 'Interrupted' : [failed ? `Error (${r.label})` : 'Done',
+        r.turns != null && `${r.turns} turns`, this.bg.length && this.bgText()].filter(Boolean).join(' | '),
+        interrupted ? '' : `${(r.ms / 1000).toFixed(1)}s`);
+      this.running.clear();
+      if (this.streamIdx != null) this.upsert(this.streamIdx); // a stream cut off before the final message: render it once more, with links
+      this.streamIdx = null;
+      this.setBusy(false);
+      saveChat(this.chat);
+      if (!interrupted && !failed) this.autoName(2);
+      this.autoworkNext(interrupted, failed);
+    } finally { if (this.busy) this.setBusy(false); } // the turn is over no matter what
   }
 
-  onResult(ev) {
-    this.requestContext();
-    this.idleCompacting = false;
-    const interrupted = this.interrupted, failed = !interrupted && (ev.is_error || (ev.subtype && ev.subtype !== 'success'));
-    if (interrupted) {
-      this.interrupted = false;
-      this.push({ role: 'info', md: '> Interrupted' });
-    } else if (failed) {
-      this.push({ role: 'info', md: `> **Error:** ${ev.subtype}: ${ev.result || (ev.errors || []).join('; ') || 'error'}` });
-    }
-    this.clearAsks();
-    this.agent(interrupted ? 'Interrupted' : [failed ? `Error (${ev.subtype || 'error'})` : 'Done',
-      `${ev.num_turns ?? '?'} turns`, this.bg.length && this.bgText()].filter(Boolean).join(' | '),
-      interrupted ? '' : `${((ev.duration_ms || 0) / 1000).toFixed(1)}s`);
-    this.running.clear();
-    if (this.streamIdx != null) this.upsert(this.streamIdx); // a stream cut off before the final message: render it once more, with links
-    this.streamIdx = null;
-    this.setBusy(false);
-    saveChat(this.chat);
-    if (!interrupted && !failed) this.autoName(2);
-    this.autoworkNext(interrupted, failed);
+  // ---------- permission prompts: the backend asks, the webview shows a card, answer() replies ----------
+
+  ask({ id, name, input, canAlways }) {
+    const title = toolLabel({ name, input });
+    this.asks.set(id, { title, detail: askDetail(name, input), canAlways });
+    this.agent(`Waiting for permission: ${title}`);
+    this.post({ type: 'ask', id, ...this.asks.get(id) });
   }
 
-  // ---------- permission prompts: the CLI asks (can_use_tool), the webview shows a card, answer() replies ----------
-
-  askPermission({ request_id: id, request: r }) {
-    if (r.tool_name === 'AskUserQuestion') return this.respond(id, { behavior: 'deny', message: 'Questions are not supported in this chat UI. Decide yourself or ask in plain text.' });
-    this.asks.set(id, r);
-    this.agent(`Waiting for permission: ${toolLabel({ name: r.tool_name, input: r.input })}`);
-    this.post({ type: 'ask', ...this.askCard(id) });
-  }
-
-  askCard(id) {
-    const r = this.asks.get(id);
-    return { id, title: toolLabel({ name: r.tool_name, input: r.input }), detail: askDetail(r.tool_name, r.input), canAlways: !!this.rules(r).length };
-  }
-
-  // "Always allow" saves only the tool rules; the other suggestions (mode, directories) are broader than what the user is approving.
-  rules(r) { return (r.permission_suggestions || []).filter(s => s.type === 'addRules'); }
+  askCard(id) { return { id, ...this.asks.get(id) }; }
 
   answer(id, decision) {
-    const r = this.asks.get(id);
-    if (!r) return;
+    if (!this.asks.has(id)) return;
     this.dropAsk(id);
-    this.respond(id, decision === 'deny' ? { behavior: 'deny', message: 'The user denied this action' }
-      : { behavior: 'allow', updatedInput: r.input, ...(decision === 'always' && { updatedPermissions: this.rules(r) }) });
+    this.be?.answer(id, decision);
   }
 
-  respond(id, response) {
-    this.proc?.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id, response } }) + '\n');
-  }
+  askGone(id) { this.dropAsk(id); }
 
   dropAsk(id) {
     if (!this.asks.delete(id)) return;
@@ -1518,23 +1329,6 @@ class ChatSession {
     for (const id of [...this.asks.keys()]) this.dropAsk(id);
   }
 
-  // Live estimate while streaming; needs a known window (the CLI's exact numbers arrive via onContextUsage after each turn).
-  setUsage(u) {
-    const c = this.chat.context;
-    if (!u || !c) return;
-    const used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
-    this.chat.context = { ...c, used };
-    this.postContext();
-  }
-
-  // Response to the get_context_usage request sent after each turn: exact token count and window from the CLI.
-  onContextUsage(r) {
-    if (!r?.maxTokens) return;
-    this.chat.context = { used: r.totalTokens, window: r.maxTokens, model: r.model };
-    this.postContext();
-    saveChat(this.chat);
-  }
-
   postContext() {
     if (this.chat.context) this.post({ type: 'ctx', ...this.chat.context });
     this.writeAwUsage();
@@ -1544,6 +1338,7 @@ class ChatSession {
 
   updateStatusBar() {
     if (ChatSession.active !== this) return;
+    showStatusUsage();
     const c = this.chat.context;
     statusItem.text = c ? `ctx ${Math.round((100 * c.used) / c.window)}%` : 'ctx -';
     statusItem.tooltip = c ? `${c.used.toLocaleString()} / ${c.window.toLocaleString()} tokens` : 'Claude Lite';
@@ -1639,17 +1434,18 @@ function activate(context) {
   usageItem.command = 'claudeLite.openChat';
   globalState = context.globalState;
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('claudelite-diff', diffProvider));
-  showUsage(globalState.get('usage'));
-  fetchModels(); // fetched fresh on every VS Code start (no tokens used); validates defaults when done
-  checkForUpdate(); // compares `claude --version` with the npm registry; never installs on its own
+  lastUsage = globalState.get('usage2') || {};
+  showUsage();
+  fetchModels(cfg().get('provider') in PROVIDERS ? cfg().get('provider') : 'claude'); // fetched fresh on every VS Code start (no tokens used); validates defaults when done
+  Object.keys(PROVIDERS).forEach(checkForUpdate); // compares `<cli> --version` with the npm registry; never installs on its own
   context.subscriptions.push(vscode.window.onDidCloseTerminal(t => {
-    if (t === loginTerm) { loginTerm = undefined; fetchModels(); } // login finished (or abandoned): re-check and reload models
+    if (t === loginTerm) { loginTerm = undefined; fetchModels(loginProvider); } // login finished (or abandoned): re-check and reload models
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
     if (['autowork', 'autoworkNudges', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) for (const s of ChatSession.sessions.values()) s.syncAutowork();
     if (['cacheTtl', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) {
-      cacheEnvRev++;
+      ClaudeBackend.envRev++;
       for (const s of ChatSession.sessions.values()) s.syncPending();
     }
   }));
@@ -1658,11 +1454,11 @@ function activate(context) {
     statusItem, usageItem, { dispose: () => clearInterval(ticker) },
     vscode.commands.registerCommand('claudeLite.newChat', () => ChatSession.open(newChat())),
     vscode.commands.registerCommand('claudeLite.openChat', pickChat),
-    vscode.commands.registerCommand('claudeLite.login', runLogin),
+    vscode.commands.registerCommand('claudeLite.login', () => runLogin(ChatSession.active?.chat.provider)),
     vscode.commands.registerCommand('claudeLite.refreshModels', async () => {
-      const list = await fetchModels();
-      if (list) vscode.window.showInformationMessage(`Claude Lite: ${list.length} models loaded`);
-      else vscode.window.showErrorMessage(`Claude Lite: could not fetch the model list - ${models.error}`);
+      const p = ChatSession.active?.chat.provider || 'claude', list = await fetchModels(p);
+      if (list) vscode.window.showInformationMessage(`Claude Lite: ${list.length} ${PROVIDERS[p].label} models loaded`);
+      else vscode.window.showErrorMessage(`Claude Lite: could not fetch the model list - ${PROVIDERS[p].models.error}`);
     }),
     vscode.commands.registerCommand('claudeLite.searchChats', searchChats),
     vscode.commands.registerCommand('claudeLite.openTranscript', () => {

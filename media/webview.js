@@ -172,7 +172,7 @@ function showCache() {
 let pendRestart = false, pendChanges = [];
 function showSend(reset) {
   const b = $('send'), tips = [];
-  if (pendRestart) tips.push('Restarts the claude process (resumes this session) to apply:\n' + pendChanges.join('\n'));
+  if (pendRestart) tips.push('Restarts the process (resumes this session) to apply:\n' + pendChanges.join('\n'));
   if (reset) tips.push('The prompt cache belongs to the previous model: the next request is billed at full price (cache reset).');
   b.textContent = pendRestart ? (reset ? 'Send + Restart (cache reset)' : 'Send + Restart') : reset ? 'Send (cache reset)' : 'Send';
   b.title = tips.join('\n\n');
@@ -205,6 +205,7 @@ window.addEventListener('message', ({ data: m }) => {
       }
       setModel(m.settings.model || '');
       setAutowork(!!m.autowork);
+      setProvider(m);
       log.innerHTML = '';
       $('asks').replaceChildren();
       m.asks.forEach(addAsk);
@@ -245,6 +246,15 @@ function addAsk({ id, title, detail, canAlways }) {
   card.append(head, body, btns);
   $('asks').append(card);
 }
+
+// Provider dropdown (locked once the chat has messages) and what the provider's CLI supports.
+function setProvider({ provider, label, caps, locked }) {
+  $('provider').value = provider;
+  $('provider').disabled = locked;
+  input.placeholder = 'Message ' + label + '...  (Enter = send, Shift+Enter = newline, Ctrl+F = find, / = commands)';
+  $('cache').style.display = $('cache').previousElementSibling.style.display = caps.cache ? '' : 'none';
+}
+$('provider').onchange = () => vscode.postMessage({ type: 'provider', value: $('provider').value });
 
 // Autowork toggle: the host owns the global claudeLite.autowork setting; this only mirrors it.
 function setAutowork(on) {
@@ -301,16 +311,17 @@ $('model').addEventListener('change', () => {
 // Scroll wheel over a dropdown steps through its options (skipping disabled ones and "Custom...").
 // The host is told once the wheel settles, so scrolling through options doesn't produce a note per step.
 const wheelTimers = {};
-for (const k of ['model', 'effort', 'permissionMode']) {
+for (const k of ['provider', 'model', 'effort', 'permissionMode']) {
   const sel = $(k);
   sel.addEventListener('wheel', e => {
     e.preventDefault();
+    if (sel.disabled) return;
     const opts = [...sel.options].filter(o => o.value !== '__custom' && !o.disabled);
     const i = opts.findIndex(o => o.value === sel.value) + Math.sign(e.deltaY);
     if (!e.deltaY || i < 0 || i >= opts.length) return;
     if (k === 'model') setModel(opts[i].value); else sel.value = opts[i].value;
     clearTimeout(wheelTimers[k]);
-    wheelTimers[k] = setTimeout(() => vscode.postMessage({ type: 'setting', key: k, value: sel.value.trim() }), 400);
+    wheelTimers[k] = setTimeout(() => sel.dispatchEvent(new Event('change')), 400);
   }, { passive: false });
 }
 
@@ -417,7 +428,7 @@ function ddOpen(sel) {
   dd.style.top = (r.top - h - 4 >= 4 ? r.top - h - 4 : r.bottom + 4) + 'px'; // above the bar when it fits (the bar sits at the bottom)
   dd.querySelector('.cur')?.scrollIntoView({ block: 'nearest' });
 }
-for (const k of ['model', 'effort', 'permissionMode']) {
+for (const k of ['provider', 'model', 'effort', 'permissionMode']) {
   $(k).addEventListener('mousedown', e => {
     if (e.button !== 0) return;
     e.preventDefault(); // no native popup
