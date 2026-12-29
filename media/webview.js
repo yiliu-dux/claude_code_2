@@ -3,22 +3,44 @@ const $ = id => document.getElementById(id);
 const log = $('log'), input = $('input');
 const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
 const scroller = $('scroller');
-// Follow new output only while the view is at the bottom. Updated on user scrolls; content growth
-// doesn't fire scroll events, so this keeps its value until the user scrolls away.
+const jumpBottom = $('jumpBottom');
 let stick = true;
 const atBottom = () => scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 30;
 // Scroll events arrive a frame after toBottom(); if more output landed meanwhile, atBottom() would be false
 // and wrongly un-stick, so events that merely report our own scroll position are ignored.
 let pinnedTop = -1;
-const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; pinnedTop = scroller.scrollTop; };
-scroller.addEventListener('scroll', () => { if (scroller.scrollTop !== pinnedTop) stick = atBottom(); });
+function toBottom() {
+  scroller.scrollTop = scroller.scrollHeight;
+  pinnedTop = scroller.scrollTop;
+  stick = true;
+  jumpBottom.hidden = true;
+}
+function syncScroll() {
+  // After scrolling away, returning to the old pinned position is a real scroll.
+  if (stick && scroller.scrollTop === pinnedTop) return;
+  stick = atBottom();
+  jumpBottom.hidden = stick;
+}
+scroller.addEventListener('scroll', syncScroll);
+jumpBottom.onclick = () => { toBottom(); input.focus({ preventScroll: true }); };
+// Keep the start of a manually expanded tool result in view when the log grows.
+log.addEventListener('click', e => {
+  if (e.target.closest('details:not([open]) > summary') && !e.target.closest('a, button')) stick = false;
+});
 // The top and bottom bars float over the full-page scroller: its padding follows their measured heights (+ 8px margin),
 // e.g. when the message box grows. Stay pinned if we were at the bottom.
 const barsFit = () => {
   document.body.style.setProperty('--top-h', ($('top').offsetHeight + 16) + 'px');
   document.body.style.setProperty('--bot-h', ($('bottom').offsetHeight + 16) + 'px');
-  if (stick) toBottom();
+  followOutput();
 };
+// Let pending scroll events run before following streamed output. Observing the log
+// also catches late layout changes (e.g. images) and batches multiple updates per frame.
+function followOutput() {
+  if (stick) toBottom();
+  else syncScroll();
+}
+new ResizeObserver(followOutput).observe(log);
 const barsObs = new ResizeObserver(barsFit);
 barsObs.observe($('top')); barsObs.observe($('bottom')); barsObs.observe(scroller);
 
@@ -112,7 +134,6 @@ function upsert(m) {
     }
     el.append(bar);
   }
-  if (stick) toBottom();
 }
 // File links (data-file is set by the host only for paths that exist) open in an editor beside the chat.
 log.addEventListener('click', e => {
@@ -214,7 +235,7 @@ window.addEventListener('message', ({ data: m }) => {
       m.asks.forEach(addAsk);
       m.messages.forEach(upsert);
       setBusy(m.busy);
-      stick = true; toBottom();
+      toBottom();
       break;
     case 'upsert': lockProvider(true); upsert(m); break;
     case 'busy': setBusy(m.busy); break;
@@ -493,7 +514,7 @@ function findScroll() {
   const r = findHits[findAt].getBoundingClientRect(), s = scroller.getBoundingClientRect();
   stick = false;
   scroller.scrollTop += r.top - s.top - s.height / 3;
-  stick = atBottom();
+  syncScroll();
 }
 // Every occurrence of the query in the rendered log (timestamps left out), case-insensitively.
 function findCollect(q) {
