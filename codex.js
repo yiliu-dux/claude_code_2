@@ -109,8 +109,9 @@ class CodexBackend {
   static LABELS = { '': 'default', auto: 'auto_review', plan: 'read-only' };
   static loginArgs = ['login'];
   static models = { state: 'loading', list: [], error: '', commands: [{ name: 'compact', description: 'Compact the conversation' }] };
-  // autoCompactPercent, turned into a token limit per thread (openThread); 0 = Codex's default.
-  static hardLimit() { const n = Number(cfg().get('autoCompactPercent')); return n >= 1 && n <= 100 ? Math.round(n) : 0; }
+  // codexAutoCompactTokens, passed per thread (openThread); 0 = Codex's default.
+  static hardLimit() { return Math.max(0, Math.round(Number(cfg().get('codexAutoCompactTokens')) || 0)); }
+  static compactAt(window) { return Math.min(CodexBackend.hardLimit() || window, window); }
 
   // ---------- account and models (no thread needed) ----------
 
@@ -121,27 +122,21 @@ class CodexBackend {
 
   static fetchModels() {
     return Rpc.once(os.homedir(), async rpc => {
-      const [{ data = [] }, windows] = await Promise.all([rpc.request('model/list'), CodexBackend.windows()]);
-      CodexBackend.contextWindows = windows;
+      const [{ data = [] }, current] = await Promise.all([rpc.request('model/list'), rpc.request('config/read').catch(() => null)]);
       if (!data.length) throw new Error('Codex returned no models');
-      const def = data.find(m => m.isDefault) || data[0];
+      const def = data.find(m => m.isDefault) || data[0]; // Codex's own default, used when config.toml names no model
+      const model = current?.config?.model || def.model;
+      const hit = data.find(m => m.model === model);
       const list = data.map(m => ({
         value: m.model, displayName: m.displayName || m.model, description: m.description,
         supportsEffort: true, supportedEffortLevels: (m.supportedReasoningEfforts || []).map(e => e.reasoningEffort),
+        defaultEffort: current?.config?.model_reasoning_effort || m.defaultReasoningEffort,
       }));
       // "default" = no model override: whatever ~/.codex/config.toml (or Codex itself) picks.
-      list.unshift({ ...list.find(m => m.value === def.model), value: 'default', displayName: `Default (${def.displayName || def.model})`, description: '' });
-      CodexBackend.defaultModel = def.model;
+      list.unshift({ ...list.find(m => m.value === (hit || def).model), value: 'default', displayName: `Default (${hit?.displayName || model})`, description: '' });
+      CodexBackend.defaultModel = model;
       return { list, commands: CodexBackend.models.commands };
     });
-  }
-
-  // Usable context window per model (model/list does not report it). {} if the CLI cannot say: then no limit is set.
-  static async windows() {
-    try {
-      const { models = [] } = JSON.parse((await runCli('codex', ['debug', 'models'])).out);
-      return Object.fromEntries(models.map(m => [m.slug, Math.floor(m.context_window * (m.effective_context_window_percent || 100) / 100)]));
-    } catch { return {}; }
   }
 
   // One throwaway thread (ephemeral: never listed in Codex's history). kind 'btw' forks the chat's conversation, 'title' starts empty.
@@ -180,10 +175,8 @@ class CodexBackend {
   start() {
     const s = this.s;
     this.rpc = new Rpc(s.chat.cwd, { onNote: (m, p) => this.onNote(m, p), onRequest: m => this.onRequest(m), onClose: (code, tail, err) => s.onExit(this, code, tail, err) });
-    this.modelsLoaded = CodexBackend.contextWindows ? null : CodexBackend.windows().then(w => { CodexBackend.contextWindows = w; });
     this.ready = (async () => {
       await this.rpc.initialize();
-      await this.modelsLoaded;
       await this.openThread();
       this.rpc.request('account/rateLimits/read').then(r => this.rate(r.rateLimits), () => { /* usage is optional */ });
     })();
@@ -196,12 +189,11 @@ class CodexBackend {
   async openThread() {
     const c = this.s.chat, st = c.settings, p = policyOf(c);
     const approvalsReviewer = p.reviewer;
-    const extra = (cfg().get('extraPrompt') || '').trim(), pct = CodexBackend.hardLimit();
-    const window = CodexBackend.contextWindows?.[st.model || CodexBackend.defaultModel] || Object.values(CodexBackend.contextWindows || {})[0];
+    const extra = (cfg().get('extraPrompt') || '').trim(), limit = CodexBackend.hardLimit();
     const opts = {
       approvalsReviewer,
       ...(extra ? { developerInstructions: extra } : {}),
-      ...(pct && window ? { config: { model_auto_compact_token_limit: Math.round(window * pct / 100) } } : {}),
+      ...(limit ? { config: { model_auto_compact_token_limit: limit } } : {}),
     };
     const r = c.sessionId ? await this.rpc.request('thread/resume', { threadId: c.sessionId, excludeTurns: true, ...opts })
       : c.forkFrom ? await this.rpc.request('thread/fork', { threadId: c.forkFrom, lastTurnId: c.resumeAt || null, cwd: cwdOf(c), excludeTurns: true, ...opts })
@@ -216,8 +208,11 @@ class CodexBackend {
   send(prompt) {
     const c = this.s.chat, st = c.settings, p = policyOf(c);
     this.sent = { at: Date.now(), model: st.model || '' };
+    // Omitting model or effort keeps the previous turn's override, so "default" is sent as what it stands for.
+    const listed = CodexBackend.models.list.find(m => m.value === (st.model || 'default'));
+    const effort = st.effort || (listed?.supportedEffortLevels.includes(listed.defaultEffort) ? listed.defaultEffort : null);
     this.ready.then(() => this.rpc.request('turn/start', {
-      threadId: this.threadId, input: text(prompt), model: st.model || null, effort: st.effort || null, approvalPolicy: p.approval, sandboxPolicy: p.policy, approvalsReviewer: p.reviewer,
+      threadId: this.threadId, input: text(prompt), model: st.model || CodexBackend.defaultModel || null, effort, approvalPolicy: p.approval, sandboxPolicy: p.policy, approvalsReviewer: p.reviewer,
     })).then(r => { this.turnId = r.turn?.id || this.turnId; }, e => this.s.result({ failed: true, label: 'error', error: e.message }));
   }
 

@@ -20,6 +20,8 @@ const resultText = c => typeof c === 'string' ? c
 
 // Context size from a message's usage block (an estimate while streaming; the exact figure comes from get_context_usage).
 const usedTokens = u => (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
+// Claude Code auto-compacts this far below CLAUDE_CODE_AUTO_COMPACT_WINDOW, which it does not accept under 100k (measured on 2.x).
+const COMPACT_RESERVE = 33_000, MIN_COMPACT = 100_000 - COMPACT_RESERVE;
 
 // Where a chat's conversation continues from: its own session, or (before its first turn) the session it was
 // forked/rewound from, up to resumeAt. null = new conversation. fork=true never writes to an existing session.
@@ -45,30 +47,47 @@ function spawnClaude(chat, args) {
   const ttl = c.get('cacheTtl');
   if (ttl === '5m' || ttl === '1h') env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
   else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
-  // Auto-compact at this % of the context window (only lowers the CLI's own threshold).
-  if (ClaudeBackend.hardLimit()) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(ClaudeBackend.hardLimit());
-  else delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
-  const forward = ['MAX_THINKING_TOKENS', 'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'];
+  // Auto-compact at this many tokens. The CLI compacts COMPACT_RESERVE below the window it is given (and caps it at the model's).
+  delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+  const limit = !chat.fullWindow && ClaudeBackend.hardLimit(); // fullWindow: ask for the models' own windows
+  if (limit) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(limit + COMPACT_RESERVE);
+  else delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+  const forward = ['MAX_THINKING_TOKENS', 'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'];
   return spawnCli('claude', args, { cwd: chat.cwd, env, forward });
 }
 
-// One stream-json control request against a short-lived process; resolves to the response payload or throws.
-function controlRequest(chat, args, request, timeoutMs = 30_000) {
+// Runs fn(ask) against a short-lived process; ask(request) sends one control request and resolves to its response payload.
+function withProcess(chat, args, fn, timeoutMs = 30_000) {
   return new Promise((resolve, reject) => {
-    const p = spawnClaude(chat, [...STREAM_ARGS, ...args]);
-    let errTail = '';
-    const done = (err, res) => { clearTimeout(timer); try { p.kill(); } catch { /* gone */ } err ? reject(new Error(err)) : resolve(res); };
-    const timer = setTimeout(() => done(`timed out after ${timeoutMs / 1000}s`), timeoutMs);
+    const p = spawnClaude(chat, [...STREAM_ARGS, ...args]), pending = new Map();
+    let errTail = '', n = 0, over = false;
+    const done = (err, res) => { over = true; clearTimeout(timer); try { p.kill(); } catch { /* gone */ } err ? reject(err) : resolve(res); };
+    const timer = setTimeout(() => done(new Error(`timed out after ${timeoutMs / 1000}s`)), timeoutMs);
     p.stderr.on('data', d => { errTail = (errTail + d).slice(-500); });
     onJsonLines(p.stdout, ev => {
-      if (ev.type !== 'control_response' || ev.response?.request_id !== 'req') return;
-      if (ev.response.subtype === 'error') done(ev.response.error || 'error');
-      else done(null, ev.response.response || {});
+      const req = ev.type === 'control_response' && pending.get(ev.response?.request_id);
+      if (!req) return;
+      if (ev.response.subtype === 'error') req.reject(new Error(ev.response.error || 'error'));
+      else req.resolve(ev.response.response || {});
     });
-    p.on('error', e => done(`could not start claude: ${e.message}`));
-    p.on('close', code => done(`claude exited (code ${code}) ${errTail.trim()}`.trim()));
-    p.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'req', request }) + '\n');
+    p.on('error', e => done(new Error(`could not start claude: ${e.message}`)));
+    p.on('close', code => { if (!over) done(new Error(`claude exited (code ${code}) ${errTail.trim()}`.trim())); });
+    fn(request => new Promise((res, rej) => {
+      const id = `req${++n}`;
+      pending.set(id, { resolve: res, reject: rej });
+      p.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request }) + '\n');
+    })).then(res => done(null, res), done);
   });
+}
+const controlRequest = (chat, args, request) => withProcess(chat, args, ask => ask(request));
+
+// The "default" entry of `initialize` describes the account's default model, even when the user's settings pick another one:
+// describe the model a process without --model really uses (`get_settings`).
+function withDefault(list, model) {
+  if (!model) return list;
+  const find = id => list.find(m => m.value !== 'default' && (m.value === id || m.resolvedModel === id));
+  const hit = find(model) || find(model.replace(/\[1m\]$/i, ''));
+  return list.map(m => m.value !== 'default' ? m : { ...(hit || m), value: 'default', resolvedModel: model, displayName: `Default (${hit?.displayName || model})` });
 }
 
 class ClaudeBackend {
@@ -88,8 +107,11 @@ class ClaudeBackend {
   // No fallback model list on purpose: if the fetch fails the UI says so.
   static models = { state: 'loading', list: [], error: '', commands: [] };
 
-  // The CLI's own auto-compact % (autoCompactPercent), 0 = its default. Autowork treats it as the hard limit.
-  static hardLimit() { const n = Number(cfg().get('autoCompactPercent')); return n >= 1 && n <= 100 ? Math.round(n) : 0; }
+  // The CLI's own auto-compact point in tokens (autoCompactTokens), 0 = its default. Autowork treats it as the hard limit.
+  static hardLimit() { const n = Math.round(Number(cfg().get('autoCompactTokens')) || 0); return n > 0 ? Math.max(n, MIN_COMPACT) : 0; }
+
+  // Where auto-compaction happens in a window of this size.
+  static compactAt(window) { return Math.min(ClaudeBackend.hardLimit() || window, window - COMPACT_RESERVE); }
 
   // ---------- account and models (no process needed) ----------
 
@@ -100,10 +122,24 @@ class ClaudeBackend {
   }
 
   // Same data as the CLI's own /model picker: { list, commands }.
-  static async fetchModels() {
-    const r = await controlRequest({ cwd: os.homedir(), settings: {} }, [], { subtype: 'initialize' });
-    if (!r.models?.length) throw new Error('CLI returned no models');
-    return { list: r.models, commands: r.commands || [] };
+  // Resolves as soon as the list is known; the per-model details are filled into it afterwards, then onDetails() is called.
+  static fetchModels(onDetails) {
+    return new Promise((resolve, reject) => withProcess({ cwd: os.homedir(), settings: {}, fullWindow: true }, ['--no-session-persistence'], async ask => {
+      const r = await ask({ subtype: 'initialize' });
+      if (!r.models?.length) throw new Error('CLI returned no models');
+      const applied = () => ask({ subtype: 'get_settings' }).then(x => x.applied, () => null);
+      const current = await applied(), list = withDefault(r.models, current?.model);
+      resolve({ list, commands: r.commands || [] });
+      // Each model's default effort and context window: what the CLI reports after switching to it (nothing is saved).
+      const window = () => ask({ subtype: 'get_context_usage' }).then(x => x.maxTokens, () => null);
+      for (const m of list) {
+        if (m.value === 'default') { m.defaultEffort = current?.effort || null; m.contextWindow = await window(); }
+        else if (await ask({ subtype: 'set_model', model: m.value }).then(() => true, () => false)) {
+          m.defaultEffort = (await applied())?.effort || null;
+          m.contextWindow = await window();
+        }
+      }
+    }).then(() => onDetails?.(), reject));
   }
 
   // ---------- one-shot calls that are not part of the session ----------
@@ -179,7 +215,9 @@ class ClaudeBackend {
   apply(key, value) {
     const id = `set_${crypto.randomUUID()}`;
     this.liveReqs.set(id, { key, value });
-    this.write({ type: 'control_request', request_id: id, request: LIVE[key](value) });
+    // set_model without a model means the account's default, not the configured one: name it.
+    const sent = key === 'model' && !value ? ClaudeBackend.models.list.find(m => m.value === 'default')?.resolvedModel || '' : value;
+    this.write({ type: 'control_request', request_id: id, request: LIVE[key](sent) });
   }
 
   // "Always allow" saves only the tool rules; the other suggestions (mode, directories) are broader than what the user is approving.
@@ -194,6 +232,13 @@ class ClaudeBackend {
   }
 
   respond(id, response) { this.write({ type: 'control_response', response: { subtype: 'success', request_id: id, response } }); }
+
+  // The model's window. get_context_usage reports the auto-compact window instead once we set one.
+  windowOf(r) {
+    if (r.autocompactSource !== 'env') return r.maxTokens;
+    const listed = ClaudeBackend.models.list.find(m => m.resolvedModel === r.model || m.resolvedModel === `${r.model}[1m]`);
+    return listed?.contextWindow || this.s.chat.context?.window || r.maxTokens; // unlisted (custom) model: the compact window
+  }
 
   // ---------- stream-json events -> session hooks ----------
 
@@ -217,7 +262,7 @@ class ClaudeBackend {
       }
       case 'control_response': {
         const { request_id: id, subtype, error } = ev.response || {};
-        if (id === 'ctx') { const r = ev.response.response; if (r?.maxTokens) s.usage({ used: r.totalTokens, window: r.maxTokens, model: r.model }); }
+        if (id === 'ctx') { const r = ev.response.response; if (r?.maxTokens) s.usage({ used: r.totalTokens, window: this.windowOf(r), model: r.model }); }
         else if (this.liveReqs.has(id)) {
           const { key, value } = this.liveReqs.get(id);
           this.liveReqs.delete(id);

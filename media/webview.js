@@ -149,7 +149,8 @@ function setCtx(c) {
   const pct = Math.min(100, 100 * c.used / c.window);
   const p = document.createElement('span');
   p.textContent = pct.toFixed(0) + '%';
-  if (pct >= 50) p.className = 'crit'; else if (pct >= 20) p.className = 'warn';
+  const near = c.used / (c.limit || c.window); // colored by how close auto-compaction is
+  if (near >= 0.9) p.className = 'crit'; else if (near >= 0.8) p.className = 'warn';
   const w = document.createElement('span'); w.className = 'total'; w.textContent = ' (' + fmt(c.used) + ' / ' + fmt(c.window) + ')';
   $('ctxlabel').replaceChildren(p, w);
   $('ctxwrap').title = (c.model || '') + ' - ' + c.used.toLocaleString() + ' tokens';
@@ -306,7 +307,8 @@ function buildEfforts(info, value) {
   const all = () => [...new Set((models || []).flatMap(m => m.supportedEffortLevels || []))];
   const levels = ['', ...(info && !info.supportsEffort ? [] : info?.supportedEffortLevels || all())];
   if (value && !levels.includes(value)) levels.push(value);
-  $('effort').replaceChildren(...levels.map(l => new Option(l || 'default', l)));
+  const def = info?.defaultEffort ? `default (${info.defaultEffort})` : 'default';
+  $('effort').replaceChildren(...levels.map(l => new Option(l || def, l)));
   $('effort').value = value;
 }
 $('model').addEventListener('change', () => {

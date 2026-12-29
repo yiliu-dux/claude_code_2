@@ -349,7 +349,8 @@ const NAMES = { model: 'Model', effort: 'Effort', thinking: 'Thinking', permissi
 const optionsOf = B => Object.fromEntries(Object.entries(B.CHOICES).map(([k, vs]) => [k, vs.map(v => [v, B.LABELS[v] ?? v])]));
 
 const AW_MARKER = '[[compact+continue]]'; // autowork: the agent's "compact me and continue" signal
-const awNudges = () => (cfg().get('autoworkNudges') || []).map(Number).filter(n => n > 0 && n < 100).sort((a, b) => a - b); // context % at which the agent is reminded
+const awNudges = provider => (cfg().get(provider === 'codex' ? 'codexAutoworkNudgeTokens' : 'autoworkNudgeTokens') || []).map(Number).filter(n => n > 0).sort((a, b) => a - b); // context tokens at which the agent is reminded
+const num = n => Math.round(n).toLocaleString('en-US');
 
 // ---------- model lists: asked from each CLI itself (same data as its own model picker) ----------
 
@@ -376,7 +377,7 @@ function normalizeChats(provider) {
     if (renamed || effortFix) saveChat(s.chat);
     s.post({ type: 'setting', key: 'model', value: s.chat.settings.model });
   }
-  if (provider === 'claude') warnDefaults();
+  warnDefaults(provider);
 }
 
 // Fetched on activation (the default provider), when a chat of the other provider opens, and on "Refresh Models".
@@ -390,7 +391,7 @@ function fetchModels(provider = 'claude') {
     try {
       // Logged out, the CLI's list lacks the models, which would show up as a misleading "default model isn't in the list".
       if (await B.loggedIn() === false) { offerLogin(provider); throw new Error(`Not logged in (run ${provider} ${B.loginArgs.join(' ')})`); }
-      B.models = { ...(await B.fetchModels()), state: 'ok', error: '' };
+      B.models = { ...(await B.fetchModels(() => postModels())), state: 'ok', error: '' };
     } catch (e) {
       B.models = { state: 'error', list: [], error: e.message, commands: [] };
     }
@@ -406,12 +407,12 @@ const ensureModels = provider => { if (PROVIDERS[provider].models.state === 'loa
 // ---------- validating user defaults against what the CLI / this UI actually support ----------
 
 // Returns sanitized defaults plus a list of problems (invalid values fall back to the CLI default).
-// The default* settings are written for Claude: for Codex only the values that fit are taken over, silently.
+// Model and effort are set per provider (default* / codexDefault*); the permission mode is shared.
 function checkDefaults(provider = 'claude') {
-  const B = PROVIDERS[provider], c = cfg(), problems = [], warn = p => provider === 'claude' && problems.push(p);
+  const B = PROVIDERS[provider], c = cfg(), problems = [], warn = p => problems.push(p);
   const s = provider === 'claude'
     ? { model: c.get('defaultModel'), effort: c.get('defaultEffort'), thinking: c.get('defaultThinking'), permissionMode: c.get('defaultPermissionMode') }
-    : { model: '', effort: c.get('defaultEffort'), thinking: 'default', permissionMode: c.get('defaultPermissionMode') };
+    : { model: c.get('codexDefaultModel'), effort: c.get('codexDefaultEffort'), thinking: 'default', permissionMode: c.get('defaultPermissionMode') };
   const m = normalizeModel(B.models, s.model);
   if (m.ok === false) { warn(`Default model "${s.model}" isn't in the model list`); s.model = ''; }
   else s.model = m.value;
@@ -425,10 +426,10 @@ function checkDefaults(provider = 'claude') {
   return { settings: s, problems };
 }
 
-async function warnDefaults() {
-  const { problems } = checkDefaults('claude');
+async function warnDefaults(provider = 'claude') {
+  const { problems } = checkDefaults(provider);
   if (!problems.length) return;
-  const pick = await vscode.window.showWarningMessage(`Claude Lite: ${problems.join('; ')}. Using the CLI default instead.`, 'Open Settings');
+  const pick = await vscode.window.showWarningMessage(`Claude Lite (${PROVIDERS[provider].label}): ${problems.join('; ')}. Using the CLI default instead.`, 'Open Settings');
   if (pick) vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local.claude-lite');
 }
 
@@ -1164,8 +1165,8 @@ class ChatSession {
 
   // ---------- autowork (global toggle): the agent compacts itself at clean points and continues ----------
   // Protocol: when the context is getting large and work is left, the agent ends its message with AW_MARKER; the extension then
-  // compacts and sends a continue message. Nudges (claudeLite.autoworkNudges) ask for that as the context grows; the hard limit
-  // is the CLI's own auto-compact (autoCompactPercent). A turn without the marker is simply finished. The agent reads its context
+  // compacts and sends a continue message. Nudges (claudeLite.autoworkNudgeTokens) ask for that as the context grows; the hard limit
+  // is the CLI's own auto-compact (autoCompactTokens). A turn without the marker is simply finished. The agent reads its context
   // usage from a small file (postContext -> writeAwUsage). Everything travels in user turns (not --append-system-prompt), so
   // switching it on or off never restarts the process.
 
@@ -1190,8 +1191,8 @@ class ChatSession {
   writeAwUsage() {
     if (!this.awOn()) return;
     const c = this.chat.context, hard = this.B.hardLimit();
-    const text = `Context usage: ${c ? `${Math.round((100 * c.used) / c.window)}% (${c.used.toLocaleString('en-US')} of ${c.window.toLocaleString('en-US')} tokens)` : 'not known yet'}. `
-      + `Reminders at ${awNudges().map(n => n + '%').join(', ') || 'none'}${hard ? `; the CLI force-compacts at ${hard}%` : ''}.\n`;
+    const text = `Context usage: ${c ? `${num(c.used)} tokens (window ${num(c.window)})` : 'not known yet'}. `
+      + `Reminders at ${awNudges(this.chat.provider).map(num).join(', ') || 'none'}${hard ? `; the CLI force-compacts at ${num(hard)}` : ''}.\n`;
     if (text === this.awLast) return;
     this.awLast = text;
     try { fs.writeFileSync(this.awFile, text); } catch { /* the agent then reads an old or missing file; not fatal */ }
@@ -1200,12 +1201,12 @@ class ChatSession {
   // With every usage update while the agent works: once usage passes the next nudge percentage, send a reminder. It is a user
   // turn, which the CLI delivers between tool calls (no interrupt).
   awCheck() {
-    if (!this.awOn() || !this.busy || !this.be || this.awCompacting || this.interrupted || !this.chat.context?.window) return;
-    const { used, window } = this.chat.context, p = (100 * used) / window, nudges = awNudges(), due = nudges.filter(n => p >= n).length;
+    if (!this.awOn() || !this.busy || !this.be || this.awCompacting || this.interrupted || !this.chat.context) return;
+    const { used } = this.chat.context, nudges = awNudges(this.chat.provider), due = nudges.filter(n => used >= n).length;
     if (due <= this.awNudged) return;
     this.awNudged = due;
     const hard = this.B.hardLimit();
-    const text = `AUTOWORK: context is at ${Math.round(p)}%${hard ? ` (the CLI force-compacts at ${hard}%)` : ''}. If work is left, finish the current step, write a short handoff and end your message with ${AW_MARKER} on its own last line. If you are done, just finish normally.`;
+    const text = `AUTOWORK: context is at ${num(used)} tokens${hard ? ` (the CLI force-compacts at ${num(hard)})` : ''}. If work is left, finish the current step, write a short handoff and end your message with ${AW_MARKER} on its own last line. If you are done, just finish normally.`;
     this.push({ role: 'info', md: `> Autowork reminder ${due}/${nudges.length} sent to the agent:\n>\n> ${text}` });
     this.be.nudge(text);
   }
@@ -1330,7 +1331,8 @@ class ChatSession {
   }
 
   postContext() {
-    if (this.chat.context) this.post({ type: 'ctx', ...this.chat.context });
+    const c = this.chat.context;
+    if (c) this.post({ type: 'ctx', ...c, limit: this.B.compactAt(c.window) });
     this.writeAwUsage();
     this.awCheck();
     this.updateStatusBar();
@@ -1442,10 +1444,11 @@ function activate(context) {
     if (t === loginTerm) { loginTerm = undefined; fetchModels(loginProvider); } // login finished (or abandoned): re-check and reload models
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
-    if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
-    if (['autowork', 'autoworkNudges', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) for (const s of ChatSession.sessions.values()) s.syncAutowork();
     const changed = keys => keys.some(k => e.affectsConfiguration(`claudeLite.${k}`));
-    const claude = changed(['cacheTtl', 'autoCompactPercent']), codex = changed(['autoCompactPercent', 'extraPrompt']);
+    if (changed(['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'])) warnDefaults('claude');
+    if (changed(['codexDefaultModel', 'codexDefaultEffort'])) warnDefaults('codex');
+    if (changed(['autowork', 'autoworkNudgeTokens', 'codexAutoworkNudgeTokens', 'autoCompactTokens', 'codexAutoCompactTokens'])) for (const s of ChatSession.sessions.values()) { s.syncAutowork(); s.postContext(); }
+    const claude = changed(['cacheTtl', 'autoCompactTokens']), codex = changed(['codexAutoCompactTokens', 'extraPrompt']);
     if (claude) ClaudeBackend.envRev++;
     if (codex) CodexBackend.envRev++;
     if (claude || codex) for (const s of ChatSession.sessions.values()) s.syncPending();

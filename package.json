@@ -23,32 +23,51 @@
     "keybindings": [
       { "command": "claudeLite.newChat", "key": "ctrl+alt+n", "when": "!terminalFocus" }
     ],
-    "configuration": {
-      "title": "Claude Lite",
-      "properties": {
-        "claudeLite.provider": { "type": "string", "enum": ["claude", "codex"], "default": "claude", "description": "Which CLI new chats use (also the dropdown next to Autowork in every empty chat). A chat keeps its provider once it has messages." },
-        "claudeLite.codexPath": { "type": "string", "default": "codex", "description": "Path to the codex executable or its npm codex.cmd shim (Windows mode)." },
-        "claudeLite.claudePath": { "type": "string", "default": "claude", "description": "Path to the claude executable (Windows mode)." },
-        "claudeLite.useWsl": { "type": "boolean", "default": false, "description": "Run claude and codex inside WSL (wsl.exe -- bash -lc ...). Each CLI must be installed and logged in there." },
-        "claudeLite.checkForUpdates": { "type": "boolean", "default": true, "description": "On startup, compare the installed claude and codex versions with the latest published ones (npm registry; claude follows its autoUpdatesChannel) and warn if it is out of date. Never updates by itself; the warning offers to run `claude update` / `codex update` in a terminal." },
-        "claudeLite.chatsDir": { "type": "string", "default": "", "description": "Where chats are saved. Default: ~/.claude-lite/chats" },
-        "claudeLite.defaultModel": { "type": "string", "default": "", "description": "Default model (blank = CLI default). Use an alias/ID or display name from the chat's model dropdown, e.g. opus, sonnet, fable, haiku, claude-opus-5-5, \"Opus 5.5\". Append [1m] for 1M context. Checked against the CLI's model list; invalid values fall back to the default with a warning." },
-        "claudeLite.defaultEffort": { "type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"], "enumItemLabels": ["(CLI default)", "low", "medium", "high", "xhigh", "max"], "default": "", "description": "Effort level (--effort; Codex: reasoning effort). Levels the chosen model doesn't support fall back to the CLI default." },
-        "claudeLite.defaultThinking": { "type": "string", "enum": ["default", "off", "4000", "16000", "32000", "64000"], "default": "default", "description": "Thinking budget (sets MAX_THINKING_TOKENS)." },
-        "claudeLite.defaultPermissionMode": { "type": "string", "enum": ["auto", "plan"], "default": "auto", "description": "Permission mode new chats start in. Codex chats show these as auto_review and read-only. Tools that need approval ask in the chat (Allow / Always allow / Deny)." },
-        "claudeLite.extraPrompt": { "type": "string", "editPresentation": "multilineText", "default": "", "description": "Extra instructions appended to the system prompt (--append-system-prompt) of every chat. Blank = nothing added. Takes effect when a chat's process next starts; not used by /btw." },
-        "claudeLite.titleModel": { "type": "string", "default": "haiku", "description": "Model that names Claude chats (blank = CLI default)." },
-        "claudeLite.codexTitleModel": { "type": "string", "default": "", "description": "Model that names Codex chats (blank = the Codex default), e.g. gpt-5.6-luna." },
-        "claudeLite.cacheTtl": { "type": "string", "enum": ["1h", "5m", "auto"], "enumItemLabels": ["1 hour", "5 minutes", "auto (CLI decides)"], "default": "1h", "description": "Prompt cache lifetime (CLAUDE_CODE_PROMPT_CACHE_TTL). 1 hour costs more to write but survives longer pauses. Takes effect when a chat's process next starts (Send + Restart)." },
-        "claudeLite.autoCompactPercent": { "type": "number", "default": 30, "minimum": 0, "maximum": 100, "description": "Hard limit: the CLI auto-compacts when the context reaches this percent of the window (Claude: CLAUDE_AUTOCOMPACT_PCT_OVERRIDE; Codex: model_auto_compact_token_limit). It can only lower the CLI's own threshold. 0 = CLI default. Takes effect when a chat's process next starts (Send + Restart)." },
-        "claudeLite.autowork": { "type": "boolean", "default": false, "description": "Autowork (also the Autowork button in every chat): the agent is told to end its message with a marker when the context is getting large and work is left; the chat then compacts and tells it to continue. Needs access to read a small usage file (it may ask for permission)." },
-        "claudeLite.autoworkNudges": { "type": "array", "items": { "type": "number", "minimum": 1, "maximum": 99 }, "default": [20, 25], "description": "Autowork: context percentages at which the agent is reminded to wrap up and use the marker. Keep them below the auto-compact percent, which the CLI enforces as the hard limit." },
-        "claudeLite.autoworkMaxRounds": { "type": "number", "default": 10, "minimum": 1, "description": "Autowork: most compact + continue rounds without a message from you." },
-        "claudeLite.codexCacheTtl": { "type": "string", "enum": ["30m", "12h"], "enumItemLabels": ["30 minutes", "12 hours"], "default": "30m", "description": "Prompt cache lifetime assumed by the cache countdown in Codex chats. Display only: Codex offers no way to request a lifetime. 30 minutes is the OpenAI default for GPT-5.6 and later (cache writes 1.25x input price); 12 hours is an OpenAI API option at 2.5x cache write cost." },
-        "claudeLite.idleCompact": { "type": "boolean", "default": true, "description": "Compact a large context shortly before the 1-hour prompt cache expires (0.9 x TTL after the last request), while the cache still makes the summary cheap. Skipped when a turn is running, a permission prompt is open, the timer fires more than 60 s late (computer asleep), or you are near a plan limit. Only for the 1-hour cache TTL." },
-        "claudeLite.idleCompactMinTokens": { "type": "number", "default": 200000, "minimum": 100000, "description": "Idle compaction only runs when the context holds at least this many tokens (minimum 100000)." },
-        "claudeLite.extraArgs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Extra CLI args appended to every claude invocation." }
+    "configuration": [
+      {
+        "title": "General",
+        "order": 0,
+        "properties": {
+          "claudeLite.provider": { "type": "string", "enum": ["claude", "codex"], "default": "claude", "description": "Which CLI new chats use (also the dropdown next to Autowork in every empty chat). A chat keeps its provider once it has messages.", "order": 0 },
+          "claudeLite.useWsl": { "type": "boolean", "default": false, "description": "Run claude and codex inside WSL (wsl.exe -- bash -lc ...). Each CLI must be installed and logged in there.", "order": 1 },
+          "claudeLite.checkForUpdates": { "type": "boolean", "default": true, "description": "On startup, compare the installed claude and codex versions with the latest published ones (npm registry; claude follows its autoUpdatesChannel) and warn if it is out of date. Never updates by itself; the warning offers to run `claude update` / `codex update` in a terminal.", "order": 2 },
+          "claudeLite.chatsDir": { "type": "string", "default": "", "description": "Where chats are saved. Default: ~/.claude-lite/chats", "order": 3 },
+          "claudeLite.defaultPermissionMode": { "type": "string", "enum": ["auto", "plan"], "default": "auto", "description": "Permission mode new chats start in. Codex chats show these as auto_review and read-only. Tools that need approval ask in the chat (Allow / Always allow / Deny).", "order": 4 },
+          "claudeLite.extraPrompt": { "type": "string", "editPresentation": "multilineText", "default": "", "description": "Extra instructions appended to the system prompt (--append-system-prompt) of every chat. Blank = nothing added. Takes effect when a chat's process next starts; not used by /btw.", "order": 5 },
+          "claudeLite.autowork": { "type": "boolean", "default": true, "description": "Autowork (also the Autowork button in every chat): the agent is told to end its message with a marker when the context is getting large and work is left; the chat then compacts and tells it to continue. Needs access to read a small usage file (it may ask for permission).", "order": 6 },
+          "claudeLite.autoworkMaxRounds": { "type": "number", "default": 10, "minimum": 1, "description": "Autowork: most compact + continue rounds without a message from you.", "order": 7 }
+        }
+      },
+      {
+        "title": "Claude",
+        "order": 1,
+        "properties": {
+          "claudeLite.defaultModel": { "type": "string", "default": "Sonnet 5.6", "description": "Model new Claude chats start with (blank = the CLI default). Use an alias/ID or display name from the chat's model dropdown, e.g. opus, sonnet, fable, haiku, claude-opus-5-5, \"Opus 5.5\". Append [1m] for 1M context. Checked against the CLI's model list; invalid values fall back to the default with a warning.", "order": 0 },
+          "claudeLite.defaultEffort": { "type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"], "enumItemLabels": ["(CLI default)", "low", "medium", "high", "xhigh", "max"], "default": "", "description": "Effort level new Claude chats start with (--effort). Levels the chosen model does not support fall back to the CLI default.", "order": 1 },
+          "claudeLite.defaultThinking": { "type": "string", "enum": ["default", "off", "4000", "16000", "32000", "64000"], "default": "default", "description": "Thinking budget (sets MAX_THINKING_TOKENS).", "order": 2 },
+          "claudeLite.autoCompactTokens": { "type": "number", "default": 250000, "minimum": 0, "description": "Hard limit: Claude auto-compacts when the context reaches this many tokens (sets CLAUDE_CODE_AUTO_COMPACT_WINDOW; minimum 67000; a model with a smaller window keeps its own limit). 0 = CLI default. Takes effect when a chat's process next starts (Send + Restart).", "order": 3 },
+          "claudeLite.autoworkNudgeTokens": { "type": "array", "items": { "type": "number", "minimum": 1000 }, "default": [200000], "description": "Autowork: context sizes in tokens at which Claude is reminded to wrap up and use the marker. Keep them below autoCompactTokens.", "order": 4 },
+          "claudeLite.titleModel": { "type": "string", "default": "haiku", "description": "Model that names Claude chats (blank = CLI default).", "order": 5 },
+          "claudeLite.cacheTtl": { "type": "string", "enum": ["1h", "5m", "auto"], "enumItemLabels": ["1 hour", "5 minutes", "auto (CLI decides)"], "default": "1h", "description": "Prompt cache lifetime (CLAUDE_CODE_PROMPT_CACHE_TTL). 1 hour costs more to write but survives longer pauses. Takes effect when a chat's process next starts (Send + Restart).", "order": 6 },
+          "claudeLite.idleCompact": { "type": "boolean", "default": true, "description": "Compact a large context shortly before the 1-hour prompt cache expires (0.9 x TTL after the last request), while the cache still makes the summary cheap. Skipped when a turn is running, a permission prompt is open, the timer fires more than 60 s late (computer asleep), or you are near a plan limit. Only for the 1-hour cache TTL.", "order": 7 },
+          "claudeLite.idleCompactMinTokens": { "type": "number", "default": 150000, "minimum": 100000, "description": "Idle compaction only runs when the context holds at least this many tokens (minimum 100000).", "order": 8 },
+          "claudeLite.claudePath": { "type": "string", "default": "claude", "description": "Path to the claude executable (Windows mode).", "order": 9 },
+          "claudeLite.extraArgs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Extra CLI args appended to every claude invocation.", "order": 10 }
+        }
+      },
+      {
+        "title": "Codex",
+        "order": 2,
+        "properties": {
+          "claudeLite.codexDefaultModel": { "type": "string", "default": "GPT-6.2-Sol", "description": "Model new Codex chats start with (blank = the model in ~/.codex/config.toml). Use an ID or name from the chat's model dropdown, e.g. gpt-5.6-luna.", "order": 0 },
+          "claudeLite.codexDefaultEffort": { "type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "enumItemLabels": ["(CLI default)", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "default": "", "description": "Reasoning effort new Codex chats start with. Levels the chosen model does not support fall back to the default.", "order": 1 },
+          "claudeLite.codexAutoCompactTokens": { "type": "number", "default": 250000, "minimum": 0, "description": "Hard limit: Codex auto-compacts when the context reaches this many tokens (model_auto_compact_token_limit). 0 = Codex default. Takes effect when a chat's process next starts (Send + Restart).", "order": 2 },
+          "claudeLite.codexAutoworkNudgeTokens": { "type": "array", "items": { "type": "number", "minimum": 1000 }, "default": [200000], "description": "Autowork: context sizes in tokens at which Codex is reminded to wrap up and use the marker. Keep them below codexAutoCompactTokens.", "order": 3 },
+          "claudeLite.codexTitleModel": { "type": "string", "default": "gpt-5.6-luna", "description": "Model that names Codex chats (blank = the Codex default), e.g. gpt-5.6-luna.", "order": 4 },
+          "claudeLite.codexCacheTtl": { "type": "string", "enum": ["30m", "12h"], "enumItemLabels": ["30 minutes", "12 hours"], "default": "30m", "description": "Prompt cache lifetime assumed by the cache countdown in Codex chats. Display only: Codex offers no way to request a lifetime. 30 minutes is the OpenAI default for GPT-5.6 and later (cache writes 1.25x input price); 12 hours is an OpenAI API option at 2.5x cache write cost.", "order": 5 },
+          "claudeLite.codexPath": { "type": "string", "default": "codex", "description": "Path to the codex executable or its npm codex.cmd shim (Windows mode).", "order": 6 }
+        }
       }
-    }
+    ]
   }
 }
