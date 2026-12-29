@@ -623,6 +623,12 @@ class ChatSession {
   }
 
   get B() { return providerOf(this.chat); }
+
+  modelName(model = this.be?.activeModel ?? this.chat.applied.model) {
+    const info = normalizeModel(this.B.models, model).info;
+    if (info?.value === 'default') return info.displayName?.match(/^Default \((.+)\)$/)?.[1] || info.resolvedModel || 'Default model';
+    return info?.displayName || model || 'Default model';
+  }
   hasConversation() { return !!(this.chat.sessionId || this.chat.forkFrom); }
 
   post(m) { if (!this.disposed) this.panel.webview.postMessage(m); }
@@ -661,7 +667,7 @@ class ChatSession {
   async onMessage(m) {
     switch (m.type) {
       case 'ready': {
-        const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx })));
+        const messages = await Promise.all(this.chat.messages.map(async (msg, idx) => ({ idx, role: msg.role, rewound: msg.rewound, html: await this.html(msg.md, msg.role), ts: this.stamp(idx), ctx: msg.ctx, model: msg.model })));
         this.post({ type: 'init', chatId: this.chat.id, provider: this.chat.provider, label: this.B.label, caps: this.B.caps, locked: this.chat.messages.length > 0, settings: this.chat.settings, options: optionsOf(this.B), messages, busy: this.busy, autowork: this.awOn(), asks: [...this.asks.keys()].map(id => this.askCard(id)) });
         this.postAgent();
         this.syncPending();
@@ -778,6 +784,7 @@ class ChatSession {
   push(msg) {
     msg.ts = Date.now();
     msg.ctx = this.ctxNow(); // context size when the message appeared, shown next to its age
+    if (msg.role === 'assistant' || msg.role === 'tool' || msg.role === 'btw') msg.model = this.modelName();
     const idx = this.chat.messages.push(msg) - 1;
     this.upsert(idx);
     return idx;
@@ -798,7 +805,7 @@ class ChatSession {
     const seq = (this.renderSeq.get(idx) || 0) + 1;
     this.renderSeq.set(idx, seq);
     const html = await this.html(m.md, m.role, !streaming);
-    if (this.renderSeq.get(idx) === seq) this.post({ type: 'upsert', idx, role: m.role, rewound: m.rewound, html, ts: this.stamp(idx), ctx: m.ctx });
+    if (this.renderSeq.get(idx) === seq) this.post({ type: 'upsert', idx, role: m.role, rewound: m.rewound, html, ts: this.stamp(idx), ctx: m.ctx, model: m.model });
   }
 
   // While text streams only the markdown is rendered; file links are added by the final render (cheaper: no path lookups per tick).
@@ -1046,14 +1053,15 @@ class ChatSession {
 
   // ---------- backend hooks: what claude.js / codex.js report (their events, normalized) ----------
 
-  onInit(id) { this.chat.sessionId = id; this.agent(`Waiting for ${this.B.label}...`); }
+  onInit(id) { this.chat.sessionId = id; this.waitingForModel(); }
+  waitingForModel() { this.agent(`Waiting for ${this.modelName()}...`); }
   status(text) { this.agent(text); }
 
   // A turn the backend started by itself (e.g. a Claude background task finished): show it as running.
   turnBegin(note = '') {
     if (this.busy || this.restoring) return;
     this.setBusy(true);
-    this.agent(`${note ? note + ' - ' : ''}${this.B.label} is continuing${note ? '...' : ' on its own...'}`);
+    this.agent(`${note ? note + ' - ' : ''}${this.modelName()} is continuing${note ? '...' : ' on its own...'}`);
   }
 
   // Agent text: textStart() opens a message, textDelta() streams into it, textDone() has the final text.
@@ -1066,6 +1074,7 @@ class ChatSession {
   textDone(text) {
     if (this.streamIdx == null) return void this.push({ role: 'assistant', md: text });
     this.chat.messages[this.streamIdx].md = text;
+    this.chat.messages[this.streamIdx].model = this.modelName();
     this.chat.messages[this.streamIdx].ctx = this.ctxNow(); // includes this response now
     this.upsert(this.streamIdx);
     this.streamIdx = null;
@@ -1263,17 +1272,18 @@ class ChatSession {
     this.post({ type: 'cache', msLeft: c ? c.until - now : null, ttl: c?.ttl || null, otherLeft: other || null });
   }
 
-  // Status for the tools still waiting for a result; none left = Claude is on the next request.
+  // Once all tools return, the model is on the next request.
   showRunning() {
     const l = [...this.running.values()];
-    this.agent(!l.length ? 'Waiting for Claude...' : l.length === 1 ? `Running ${l[0]}` : `Running ${l.length} tools: ${l.join(', ')}`);
+    if (!l.length) return this.waitingForModel();
+    this.agent(l.length === 1 ? `Running ${l[0]}` : `Running ${l.length} tools: ${l.join(', ')}`);
   }
 
   bgText() {
     const n = this.bg.length;
     // The fixed sentence comes first so it stays visible on the one-line status; the (possibly very long) task commands follow, shortened in the middle. Click the line to see everything.
     const mid = (s, max = 80) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length <= max ? s : s.slice(0, Math.ceil(max / 2) - 2) + ' ... ' + s.slice(-Math.floor(max / 2) + 2); };
-    return `${n} background task${n > 1 ? 's' : ''} running, Claude continues when ${n > 1 ? 'they finish' : 'it finishes'}: ${this.bg.map(t => mid(t.description || t.task_type)).join(' | ')}`;
+    return `${n} background task${n > 1 ? 's' : ''} running, ${this.modelName()} continues when ${n > 1 ? 'they finish' : 'it finishes'}: ${this.bg.map(t => mid(t.description || t.task_type)).join(' | ')}`;
   }
 
   // A turn ended: { interrupted, failed, label, error, turns, ms } (turns: Claude only).

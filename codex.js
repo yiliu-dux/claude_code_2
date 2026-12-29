@@ -209,10 +209,11 @@ class CodexBackend {
     const c = this.s.chat, st = c.settings, p = policyOf(c);
     this.sent = { at: Date.now(), model: st.model || '' };
     // Omitting model or effort keeps the previous turn's override, so "default" is sent as what it stands for.
+    const model = this.activeModel = st.model || CodexBackend.defaultModel || null;
     const listed = CodexBackend.models.list.find(m => m.value === (st.model || 'default'));
     const effort = st.effort || (listed?.supportedEffortLevels.includes(listed.defaultEffort) ? listed.defaultEffort : null);
     this.ready.then(() => this.rpc.request('turn/start', {
-      threadId: this.threadId, input: text(prompt), model: st.model || CodexBackend.defaultModel || null, effort, approvalPolicy: p.approval, sandboxPolicy: p.policy, approvalsReviewer: p.reviewer,
+      threadId: this.threadId, input: text(prompt), model, effort, approvalPolicy: p.approval, sandboxPolicy: p.policy, approvalsReviewer: p.reviewer,
     })).then(r => { this.turnId = r.turn?.id || this.turnId; }, e => this.s.result({ failed: true, label: 'error', error: e.message }));
   }
 
@@ -254,7 +255,7 @@ class CodexBackend {
       case 'turn/started':
         this.turnId = p.turn.id;
         s.turnBegin();
-        s.status('Waiting for Codex...');
+        s.waitingForModel();
         break;
       case 'turn/completed': {
         const t = p.turn;

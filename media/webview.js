@@ -60,14 +60,14 @@ function ago(ts) {
   const d = Math.floor(min / 1440), h = Math.floor(min % 1440 / 60), mm = min % 60;
   return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + mm + 'm ago';
 }
-// "9m ago | 9% (86.0k / 1.00M)": age plus the context size when the message appeared (data-used / data-win, absent for old chats)
+// Age on the left, author and context size on the right. Older messages may have no context snapshot.
 // The usage sits in its own span floated to the right edge of the column (.tsu in webview.css).
 function tsFill(t) {
   t.textContent = ago(+t.dataset.ts);
-  if (!t.dataset.win) return;
   const u = document.createElement('span');
   u.className = 'tsu';
-  u.textContent = `${Math.round(100 * t.dataset.used / t.dataset.win)}% (${fmt(+t.dataset.used)} / ${fmt(+t.dataset.win)})`;
+  const { author, used, win } = t.dataset;
+  u.textContent = win ? `${author} | ${Math.round(100 * used / win)}% (${fmt(+used)} / ${fmt(+win)})` : author;
   t.prepend(u); // before the text: a float placed after it would drop to the next line when the text fills the row
 }
 setInterval(() => { for (const t of document.querySelectorAll('.ts[data-ts]')) tsFill(t); }, 30000);
@@ -87,6 +87,7 @@ function upsert(m) {
     const t = m.role === 'user' ? (row || document.createElement('div')) : document.createElement('span');
     t.className = 'ts';
     t.dataset.ts = m.ts;
+    t.dataset.author = m.role === 'user' ? 'User' : m.model || 'Model';
     if (m.ctx) { t.dataset.used = m.ctx.used; t.dataset.win = m.ctx.window; }
     tsFill(t);
     t.title = new Date(m.ts).toLocaleString();
@@ -215,7 +216,7 @@ window.addEventListener('message', ({ data: m }) => {
       setBusy(m.busy);
       stick = true; toBottom();
       break;
-    case 'upsert': upsert(m); break;
+    case 'upsert': lockProvider(true); upsert(m); break;
     case 'busy': setBusy(m.busy); break;
     case 'pending': pendRestart = m.restart; pendChanges = m.changes; showCache(); break; // provider / env changes: the next send restarts the process
     case 'ask': addAsk(m); break;
@@ -252,9 +253,22 @@ function addAsk({ id, title, detail, canAlways }) {
 // Provider dropdown (locked once the chat has messages) and what the provider's CLI supports.
 function setProvider({ provider, label, caps, locked }) {
   $('provider').value = provider;
-  $('provider').disabled = locked;
+  const name = $('provider-name');
+  name.textContent = label;
+  name.dataset.provider = provider;
+  lockProvider(locked);
   input.placeholder = 'Message ' + label + '...  (Enter = send, Shift+Enter = newline, Ctrl+F = find, / = commands)';
   $('cache').style.display = $('cache').previousElementSibling.style.display = caps.cache ? '' : 'none';
+}
+function lockProvider(locked) {
+  const select = $('provider');
+  if (select.disabled === locked) return;
+  if (locked) {
+    clearTimeout(wheelTimers.provider);
+    if (ddSel === select) ddClose();
+  }
+  select.disabled = $('provider-picker').hidden = locked;
+  $('provider-name').hidden = !locked;
 }
 $('provider').onchange = () => vscode.postMessage({ type: 'provider', value: $('provider').value });
 
@@ -415,6 +429,7 @@ function ddOpen(sel) {
   dd.replaceChildren(...[...sel.options].map(o => {
     const d = document.createElement('div');
     d.textContent = o.textContent;
+    if (sel.id === 'provider') d.dataset.provider = o.value;
     if (o.disabled) d.className = 'off';
     else {
       if (o.value === sel.value) d.className = 'cur';

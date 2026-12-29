@@ -17,7 +17,7 @@ Minimal VS Code wrapper around the `claude` and `codex` CLIs (uses your logged-i
 
 ## Providers: Claude and Codex
 
-The dropdown left of the model dropdown (click or scroll wheel) picks the provider for a new chat (default from `claudeLite.provider`). It locks once the chat has messages; chats made before this existed are Claude chats. Each chat has its own backend process:
+The dropdown left of the model dropdown (click or scroll wheel) picks the provider for a new chat (default from `claudeLite.provider`). Claude appears in the theme's orange and Codex in its blue. Once the chat has messages, the dropdown becomes a plain provider label. Chats made before provider selection existed are Claude chats. Message context snapshots show `User` or the model name when recorded. Each chat has its own backend process:
 
 - **Claude**: `claude -p` stream-json, as described below.
 - **Codex**: one `codex app-server` (JSON-RPC over stdio) per chat, one Codex thread per chat. Uses your Codex login (the Login button runs `codex login`). Set `claudeLite.codexPath` if `codex` is not on PATH.

@@ -296,8 +296,14 @@ class ClaudeBackend {
   onSystem(ev) {
     const s = this.s;
     switch (ev.subtype) {
-      case 'init': s.onInit(ev.session_id); break;
-      case 'status': s.status(ev.status === 'compacting' ? 'Compacting conversation...' : !ev.status || ev.status === 'requesting' ? 'Waiting for Claude...' : `${ev.status}...`); break;
+      case 'init':
+        this.activeModel = ev.model || this.activeModel;
+        s.onInit(ev.session_id);
+        break;
+      case 'status':
+        if (!ev.status || ev.status === 'requesting') s.waitingForModel();
+        else s.status(ev.status === 'compacting' ? 'Compacting conversation...' : `${ev.status}...`);
+        break;
       case 'compact_boundary': {
         const m = ev.compact_metadata || {};
         s.compacted({ trigger: m.trigger, pre: Number(m.pre_tokens) });
@@ -318,7 +324,12 @@ class ClaudeBackend {
   onStream(e) {
     const s = this.s;
     switch (e.type) {
-      case 'message_start': this.reqAt ??= Date.now(); this.reqModel = s.chat.applied.model ?? ''; s.usage({ used: usedTokens(e.message.usage) }); break; // turns the CLI starts itself have no earlier mark
+      case 'message_start':
+        this.reqAt ??= Date.now(); // turns the CLI starts itself have no earlier mark
+        this.reqModel = s.chat.applied.model ?? '';
+        this.activeModel = e.message.model || this.activeModel;
+        s.usage({ used: usedTokens(e.message.usage) });
+        break;
       case 'message_delta': if (e.usage) s.usage({ used: usedTokens(e.usage) }); break;
       case 'content_block_start': {
         const b = e.content_block;
@@ -334,6 +345,7 @@ class ClaudeBackend {
   }
 
   onAssistant(msg) {
+    if (msg.model && msg.model !== '<synthetic>') this.activeModel = msg.model;
     for (const b of msg.content || []) {
       if (b.type === 'text') this.s.textDone(b.text);
       else if (b.type === 'tool_use') this.s.toolStart(b);
