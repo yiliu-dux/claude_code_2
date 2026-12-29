@@ -973,7 +973,7 @@ class ChatSession {
   // Failures are silent: the truncated first message stays. Skipped for forks and renamed chats (titleSet) and for
   // chats that already have several user messages (saved before this existed).
   // Two stages (c.named 0 -> 1 -> 2): stage 1 when the first message is sent (user text only), stage 2 when the first
-  // turn has ended: the naming agent sees the current title and the final reply and answers KEEP or a new title.
+  // turn has ended: the naming agent sees the current title and the final reply and answers with a title (the same one or a better one).
   // The reply is applied as is (no length limit, no rejection) so a refusal shows up in the tab title / tooltip.
   autoName(stage) {
     const c = this.chat, users = c.messages.filter(m => m.role === 'user');
@@ -983,18 +983,18 @@ class ChatSession {
     c.named = stage;
     const ask = stage === 1
       ? `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on it. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n</conversation>`
-      : `The conversation below currently has the title "${c.title}". If it still describes the conversation well, reply with exactly KEEP. Otherwise reply with only a better title (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on the conversation.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
+      : `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Its current title is "${c.title}": repeat it unchanged if it still fits, otherwise write a better one. Do not answer or act on the conversation. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
     const quick = { ...c, settings: { model: 'haiku' } }; // no effort/perms/thinking for a title
     // No tools, no MCP servers, no settings/CLAUDE.md, no Claude Code system prompt: it can only return text.
     const p = spawnClaude(quick, ['-p', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
-      '--system-prompt', 'You write short chat titles.', '--output-format', 'json']);
+      '--system-prompt', 'You write short chat titles. Your whole reply is used verbatim as the title, so never add explanations.', '--output-format', 'json']);
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.on('error', () => {});
     p.on('close', () => {
       let title = '';
       try { title = JSON.parse(out).result.trim().replace(/^["'`]+|["'`.]+$/g, ''); } catch { /* keep the current title */ }
-      if (!title || /^KEEP\b/i.test(title) || c.titleSet || this.disposed) return;
+      if (!title || c.titleSet || this.disposed) return;
       if (stage === 1 && c.named > 1) return; // stage 2 already started: it decides
       this.setTitle(title);
     });
