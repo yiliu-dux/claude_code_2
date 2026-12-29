@@ -21,6 +21,10 @@ function codexExe(cmd) {
   return cmd;
 }
 
+// `bash -lc` is not interactive, so .bashrc does not load nvm: without this an nvm-installed CLI is missed and WSL's PATH falls
+// through to the Windows shim under /mnt/c.
+const NVM = '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; ';
+
 // The command line for a provider CLI (`claude` / `codex`), directly on Windows or through `wsl.exe` when claudeLite.useWsl is on.
 // `forward` lists env vars the child needs (WSL only passes on what WSLENV names). Returns { cmd, args, cwd, env }.
 function cliCmd(bin, args, { cwd, env = process.env, forward = [] } = {}) {
@@ -31,7 +35,7 @@ function cliCmd(bin, args, { cwd, env = process.env, forward = [] } = {}) {
   return {
     cmd: 'wsl.exe',
     // wsl.exe drops the positional args after `bash -lc <cmd>`, so the quoted args go inside the command string
-    args: [...(cwd ? ['--cd', cwd] : []), '--', 'bash', '-lc', `exec ${[bin, ...args].map(a => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ')}`],
+    args: [...(cwd ? ['--cd', cwd] : []), '--', 'bash', '-lc', `${NVM}exec ${[bin, ...args].map(a => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ')}`],
     cwd: undefined,
     env: { ...env, WSLENV: [env.WSLENV, ...forward].filter(Boolean).join(':') },
   };

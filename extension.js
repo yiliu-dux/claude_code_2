@@ -759,7 +759,7 @@ class ChatSession {
   // Changes that need a new process (model, effort, thinking and permissions are applied live); the Send button shows "Send + Restart" for them.
   syncPending() {
     const changes = [];
-    if (this.B.envRev !== undefined && this.appliedCacheRev !== null && this.appliedCacheRev !== this.B.envRev) changes.push('Cache TTL / auto-compact settings changed');
+    if (this.B.envRev !== undefined && this.appliedCacheRev !== null && this.appliedCacheRev !== this.B.envRev) changes.push('Cache TTL / auto-compact / prompt settings changed');
     this.post({ type: 'pending', restart: !!this.be && changes.length > 0, changes });
     return changes.length > 0;
   }
@@ -1089,8 +1089,8 @@ class ChatSession {
   }
 
   // Subagent events only update the status line, e.g. 'Agent "Find tests": running Grep: describe'.
-  subagent(parentId, tool) {
-    const who = this.tools.get(parentId)?.block.input?.description || 'subagent';
+  subagent(parentId, tool, task) {
+    const who = task || this.tools.get(parentId)?.block.input?.description || 'subagent';
     this.agent(`Agent "${who}": ${tool ? 'running ' + toolLabel(tool) : 'thinking...'}`);
   }
 
@@ -1444,10 +1444,11 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     if (['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) warnDefaults();
     if (['autowork', 'autoworkNudges', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) for (const s of ChatSession.sessions.values()) s.syncAutowork();
-    if (['cacheTtl', 'autoCompactPercent'].some(k => e.affectsConfiguration(`claudeLite.${k}`))) {
-      ClaudeBackend.envRev++;
-      for (const s of ChatSession.sessions.values()) s.syncPending();
-    }
+    const changed = keys => keys.some(k => e.affectsConfiguration(`claudeLite.${k}`));
+    const claude = changed(['cacheTtl', 'autoCompactPercent']), codex = changed(['autoCompactPercent', 'extraPrompt']);
+    if (claude) ClaudeBackend.envRev++;
+    if (codex) CodexBackend.envRev++;
+    if (claude || codex) for (const s of ChatSession.sessions.values()) s.syncPending();
   }));
   const ticker = setInterval(() => showUsage(), 60_000); // keep "resets in" current
   context.subscriptions.push(

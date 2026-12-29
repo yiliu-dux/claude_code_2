@@ -11,6 +11,9 @@ const POLICY = {
 };
 const policyOf = chat => POLICY[chat.settings.permissionMode] || POLICY.auto;
 const DECISIONS = { allow: 'accept', always: 'acceptForSession', deny: 'decline' };
+// The chat's folder as a Codex parameter. In WSL mode our path is a Windows one, so it is left out: wsl.exe --cd already put the
+// process there.
+const cwdOf = chat => (cfg().get('useWsl') ? undefined : chat.cwd);
 const text = s => [{ type: 'text', text: s }];
 
 // Minimal JSON-RPC client for `codex app-server`. Handlers (replaceable through `rpc.h`):
@@ -96,17 +99,18 @@ function diffSides(kind, diff = '') {
 class CodexBackend {
   static id = 'codex';
   static label = 'Codex';
-  static quickModel = ''; // titles: the configured default model
+  static envRev = 0; // bumped when the compaction limit or extra prompt change (both are sent when the thread is opened)
+  static get quickModel() { return (cfg().get('codexTitleModel') || '').trim(); } // titles; '' = the configured default model
   static caps = { cache: true, rewindFiles: false, bg: false, slashCommands: false };
   static CHOICES = {
-    effort: ['', 'low', 'medium', 'high', 'xhigh'],
     thinking: ['default'],
     permissionMode: ['auto', 'plan'],
   };
   static LABELS = { '': 'default', auto: 'auto_review', plan: 'read-only' };
   static loginArgs = ['login'];
   static models = { state: 'loading', list: [], error: '', commands: [{ name: 'compact', description: 'Compact the conversation' }] };
-  static hardLimit() { return 0; }
+  // autoCompactPercent, turned into a token limit per thread (openThread); 0 = Codex's default.
+  static hardLimit() { const n = Number(cfg().get('autoCompactPercent')); return n >= 1 && n <= 100 ? Math.round(n) : 0; }
 
   // ---------- account and models (no thread needed) ----------
 
@@ -117,7 +121,8 @@ class CodexBackend {
 
   static fetchModels() {
     return Rpc.once(os.homedir(), async rpc => {
-      const { data = [] } = await rpc.request('model/list');
+      const [{ data = [] }, windows] = await Promise.all([rpc.request('model/list'), CodexBackend.windows()]);
+      CodexBackend.contextWindows = windows;
       if (!data.length) throw new Error('Codex returned no models');
       const def = data.find(m => m.isDefault) || data[0];
       const list = data.map(m => ({
@@ -125,9 +130,18 @@ class CodexBackend {
         supportsEffort: true, supportedEffortLevels: (m.supportedReasoningEfforts || []).map(e => e.reasoningEffort),
       }));
       // "default" = no model override: whatever ~/.codex/config.toml (or Codex itself) picks.
-      list.unshift({ value: 'default', displayName: `Default (${def.displayName || def.model})`, supportsEffort: true });
+      list.unshift({ ...list.find(m => m.value === def.model), value: 'default', displayName: `Default (${def.displayName || def.model})`, description: '' });
+      CodexBackend.defaultModel = def.model;
       return { list, commands: CodexBackend.models.commands };
     });
+  }
+
+  // Usable context window per model (model/list does not report it). {} if the CLI cannot say: then no limit is set.
+  static async windows() {
+    try {
+      const { models = [] } = JSON.parse((await runCli('codex', ['debug', 'models'])).out);
+      return Object.fromEntries(models.map(m => [m.slug, Math.floor(m.context_window * (m.effective_context_window_percent || 100) / 100)]));
+    } catch { return {}; }
   }
 
   // One throwaway thread (ephemeral: never listed in Codex's history). kind 'btw' forks the chat's conversation, 'title' starts empty.
@@ -136,8 +150,8 @@ class CodexBackend {
     const ro = { approvalPolicy: 'never', sandbox: 'read-only' };
     return Rpc.once(chat.cwd, async rpc => {
       const { thread } = kind === 'btw'
-        ? await rpc.request('thread/fork', { threadId: chat.sessionId || chat.forkFrom, lastTurnId: chat.sessionId ? null : chat.resumeAt || null, cwd: chat.cwd, ephemeral: true, excludeTurns: true, ...ro })
-        : await rpc.request('thread/start', { cwd: chat.cwd, ephemeral: true, ...ro });
+        ? await rpc.request('thread/fork', { threadId: chat.sessionId || chat.forkFrom, lastTurnId: chat.sessionId ? null : chat.resumeAt || null, cwd: cwdOf(chat), ephemeral: true, excludeTurns: true, ...ro })
+        : await rpc.request('thread/start', { cwd: cwdOf(chat), ephemeral: true, model: (kind === 'title' && CodexBackend.quickModel) || null, ...ro });
       return new Promise((resolve, reject) => {
         let reply = '';
         const timer = setTimeout(() => reject(new Error('timed out after 180s')), 180_000);
@@ -158,6 +172,7 @@ class CodexBackend {
     this.s = session;
     this.reqs = new Map(); // request id -> the server's approval request
     this.items = new Map(); // item id -> item, for items whose tool block is open
+    this.agents = new Map(); // subagent thread id -> its task, for the status line
     this.threadId = null;
     this.turnId = null;
   }
@@ -165,8 +180,10 @@ class CodexBackend {
   start() {
     const s = this.s;
     this.rpc = new Rpc(s.chat.cwd, { onNote: (m, p) => this.onNote(m, p), onRequest: m => this.onRequest(m), onClose: (code, tail, err) => s.onExit(this, code, tail, err) });
+    this.modelsLoaded = CodexBackend.contextWindows ? null : CodexBackend.windows().then(w => { CodexBackend.contextWindows = w; });
     this.ready = (async () => {
       await this.rpc.initialize();
+      await this.modelsLoaded;
       await this.openThread();
       this.rpc.request('account/rateLimits/read').then(r => this.rate(r.rateLimits), () => { /* usage is optional */ });
     })();
@@ -179,9 +196,16 @@ class CodexBackend {
   async openThread() {
     const c = this.s.chat, st = c.settings, p = policyOf(c);
     const approvalsReviewer = p.reviewer;
-    const r = c.sessionId ? await this.rpc.request('thread/resume', { threadId: c.sessionId, excludeTurns: true, approvalsReviewer })
-      : c.forkFrom ? await this.rpc.request('thread/fork', { threadId: c.forkFrom, lastTurnId: c.resumeAt || null, cwd: c.cwd, excludeTurns: true, approvalsReviewer })
-      : await this.rpc.request('thread/start', { cwd: c.cwd, model: st.model || null, approvalPolicy: p.approval, sandbox: p.mode, approvalsReviewer });
+    const extra = (cfg().get('extraPrompt') || '').trim(), pct = CodexBackend.hardLimit();
+    const window = CodexBackend.contextWindows?.[st.model || CodexBackend.defaultModel] || Object.values(CodexBackend.contextWindows || {})[0];
+    const opts = {
+      approvalsReviewer,
+      ...(extra ? { developerInstructions: extra } : {}),
+      ...(pct && window ? { config: { model_auto_compact_token_limit: Math.round(window * pct / 100) } } : {}),
+    };
+    const r = c.sessionId ? await this.rpc.request('thread/resume', { threadId: c.sessionId, excludeTurns: true, ...opts })
+      : c.forkFrom ? await this.rpc.request('thread/fork', { threadId: c.forkFrom, lastTurnId: c.resumeAt || null, cwd: cwdOf(c), excludeTurns: true, ...opts })
+      : await this.rpc.request('thread/start', { cwd: cwdOf(c), model: st.model || null, approvalPolicy: p.approval, sandbox: p.mode, ...opts });
     this.threadId = r.thread.id;
     // no plan check of our own: if Codex does not grant the reviewer (account or policy), say so; approvals then come to the user
     if (p.reviewer === 'auto_review' && r.approvalsReviewer && r.approvalsReviewer !== p.reviewer) this.s.note('auto_review is not available for this account: approvals are asked here');
@@ -229,6 +253,8 @@ class CodexBackend {
 
   onNote(method, p) {
     const s = this.s;
+    // subagent threads report on the same connection; their turns and messages are not the chat's
+    if (this.threadId && p.threadId && p.threadId !== this.threadId) return this.onSubagent(method, p);
     switch (method) {
       case 'turn/started':
         this.turnId = p.turn.id;
@@ -260,6 +286,19 @@ class CodexBackend {
         break;
       case 'serverRequest/resolved': this.reqs.delete(String(p.requestId)); s.askGone(String(p.requestId)); break;
     }
+  }
+
+  // Status line only, like Claude subagents. Their items are kept so that an approval card can name the file.
+  onSubagent(method, p) {
+    if (method === 'serverRequest/resolved') { this.reqs.delete(String(p.requestId)); this.s.askGone(String(p.requestId)); }
+    const i = p.item;
+    if (method !== 'item/started' || i.type === 'userMessage') return;
+    this.items.set(i.id, i);
+    const tool = i.type === 'commandExecution' ? { name: 'Bash', input: { command: i.commandActions?.[0]?.command || i.command } }
+      : i.type === 'fileChange' ? { name: 'Edit', input: { file_path: i.changes?.[0]?.path } }
+      : i.type === 'mcpToolCall' ? { name: `${i.server}.${i.tool}`, input: i.arguments || {} }
+      : i.type === 'webSearch' ? { name: 'WebSearch', input: { query: i.query } } : undefined;
+    this.s.subagent(p.threadId, tool, this.agents.get(p.threadId));
   }
 
   // Prompt cache: Codex reports no lifetime and offers no way to choose one, so the countdown assumes claudeLite.codexCacheTtl,
@@ -294,6 +333,22 @@ class CodexBackend {
           else s.toolDone(`${id}:${i}`, item.status, item.status !== 'completed');
         });
         break;
+      case 'collabAgentToolCall': { // spawning shows as an Agent tool block; the other calls (wait, ...) only as status
+        if (item.tool !== 'spawnAgent') { if (!done) s.status('Waiting for subagents...'); break; }
+        const task = String(item.prompt || 'subagent').split('\n')[0].slice(0, 60);
+        if (!done) { s.toolStart({ id, name: 'Agent', input: { description: task, prompt: item.prompt } }); break; }
+        for (const t of item.receiverThreadIds || []) this.agents.set(t, task);
+        s.toolDone(id, `Subagent started${item.model ? ` (${item.model})` : ''}`, item.status !== 'completed');
+        break;
+      }
+      case 'subAgentActivity': { // how newer models report spawning (kind 'started'; 'completed' needs no block)
+        if (item.kind !== 'started') break;
+        const task = String(item.agentPath || '').split('/').pop() || 'subagent';
+        this.agents.set(item.agentThreadId, task);
+        if (!done) s.toolStart({ id, name: 'Agent', input: { description: task } });
+        else s.toolDone(id, `Subagent started${item.model ? ` (${item.model})` : ''}`, false);
+        break;
+      }
       case 'mcpToolCall':
         if (!done) s.toolStart({ id, name: `${item.server}.${item.tool}`, input: item.arguments || {} });
         else s.toolDone(id, JSON.stringify(item.result ?? item.error ?? item.status), item.status === 'failed');

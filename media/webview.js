@@ -203,6 +203,7 @@ window.addEventListener('message', ({ data: m }) => {
         $(k).replaceChildren(...opts.map(([v, label]) => new Option(label, v)));
         $(k).value = m.settings[k] ?? '';
       }
+      buildEfforts(undefined, m.settings.effort || '');
       setModel(m.settings.model || '');
       setAutowork(!!m.autowork);
       setProvider(m);
@@ -224,7 +225,7 @@ window.addEventListener('message', ({ data: m }) => {
     case 'agent': agentMsg = { text: m.text, time: m.time, since: Date.now() - m.age }; showAgent(); break;
     case 'note': setNote(m.text); break;
     case 'rate': setRate(m); break;
-    case 'setting': if (m.key === 'model') setModel(m.value); else $(m.key).value = m.value; break;
+    case 'setting': if (m.key === 'model') setModel(m.value); else if (m.key === 'effort') { buildEfforts(undefined, m.value); setModel(curModel); } else $(m.key).value = m.value; break;
     case 'models': buildModels(m); cliCmds = m.commands || []; slashUpdate(); break;
     case 'autowork': setAutowork(m.on); break;
   }
@@ -297,10 +298,16 @@ function setModel(v) {
   }
   sel.value = curModel = v;
   sel.title = sel.selectedOptions[0]?.title || '';
-  // Grey out effort levels the chosen model doesn't support.
-  const info = models?.find(m => (m.value === 'default' ? '' : m.value) === v);
-  for (const o of $('effort').options)
-    o.disabled = !!(o.value && info && (!info.supportsEffort || (info.supportedEffortLevels && !info.supportedEffortLevels.includes(o.value))));
+  buildEfforts(models?.find(m => (m.value === 'default' ? '' : m.value) === v), $('effort').value);
+}
+// The effort options are the levels the CLI lists for the model (any listed level while the model is unknown, e.g. a custom one).
+// The chosen value stays in the list even before the models arrive.
+function buildEfforts(info, value) {
+  const all = () => [...new Set((models || []).flatMap(m => m.supportedEffortLevels || []))];
+  const levels = ['', ...(info && !info.supportsEffort ? [] : info?.supportedEffortLevels || all())];
+  if (value && !levels.includes(value)) levels.push(value);
+  $('effort').replaceChildren(...levels.map(l => new Option(l || 'default', l)));
+  $('effort').value = value;
 }
 $('model').addEventListener('change', () => {
   const v = $('model').value;

@@ -75,12 +75,11 @@ class ClaudeBackend {
   static id = 'claude';
   static label = 'Claude';
   static envRev = 0; // bumped when the cache TTL / auto-compact settings change (env vars read once at process start)
-  static quickModel = 'haiku'; // titles
+  static get quickModel() { return (cfg().get('titleModel') || '').trim(); } // titles; '' = the CLI default
   static caps = { cache: true, rewindFiles: true, bg: true, slashCommands: true };
   // Dropdown values (the first one is the fallback for an invalid default) and their labels where they differ.
   // package.json repeats the values as the enums of the claudeLite.default* settings.
   static CHOICES = {
-    effort: ['', 'low', 'medium', 'high', 'xhigh', 'max'],
     thinking: ['default', 'off', '4000', '16000', '32000', '64000'],
     permissionMode: ['auto', 'plan'],
   };
