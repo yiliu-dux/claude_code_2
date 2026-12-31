@@ -310,9 +310,15 @@ function setAutowork(on) {
     : 'Click to let the agent compact itself at clean points and continue by itself (settings: claudeLite.autowork*)';
 }
 
-// Model dropdown: exactly what the CLI reported (no fallback list) + any custom ID + "Custom...".
-let curModel = '', models = null;
-function buildModels({ state, list, error }) {
+// Keep hidden options so an active model still has its label and effort levels.
+let curModel = '', models = null, hidden = new Set();
+function modelOption(label, value) {
+  const o = new Option(label, value === 'default' ? '' : value);
+  o.hidden = o.disabled = hidden.has(label) || hidden.has(value);
+  return o;
+}
+function buildModels({ state, list, error, hiddenModels }) {
+  hidden = new Set(Array.isArray(hiddenModels) ? hiddenModels : []);
   models = list;
   const btn = $('refreshModels');
   btn.disabled = state === 'loading';
@@ -323,10 +329,11 @@ function buildModels({ state, list, error }) {
     : 'Asking the CLI for its model list...';
   if (state === 'error') setNote('Could not fetch model list: ' + error);
   const sel = $('model');
+  if (ddSel === sel) ddClose();
   sel.innerHTML = '';
   if (state !== 'ok') sel.add(new Option(state === 'loading' ? 'Loading models...' : 'Model list unavailable', ''));
   for (const m of list) {
-    const o = new Option(m.displayName || m.value, m.value === 'default' ? '' : m.value); // "default" = no --model flag
+    const o = modelOption(m.displayName || m.value, m.value);
     o.title = [m.description, m.resolvedModel].filter(Boolean).join(' - ');
     sel.add(o);
   }
@@ -338,7 +345,7 @@ function setModel(v) {
   if (![...sel.options].some(o => o.value === v)) {
     const base = v.replace(/\[1m\]$/i, ''), pinned = models?.find(m => m.resolvedModel === base);
     const label = pinned ? pinned.displayName + ' (pinned ' + v + ')' : v + ' (custom)';
-    sel.insertBefore(new Option(label, v), sel.querySelector('[value="__custom"]'));
+    sel.insertBefore(modelOption(label, v), sel.querySelector('[value="__custom"]'));
   }
   sel.value = curModel = v;
   sel.title = sel.selectedOptions[0]?.title || '';
@@ -368,7 +375,8 @@ for (const k of ['provider', 'model', 'effort', 'permissionMode']) {
   sel.addEventListener('wheel', e => {
     e.preventDefault();
     if (sel.disabled) return;
-    const opts = [...sel.options].filter(o => o.value !== '__custom' && !o.disabled);
+    // A hidden current model is still the starting point for scrolling.
+    const opts = [...sel.options].filter(o => o.value !== '__custom' && (!o.disabled || o.selected));
     const i = opts.findIndex(o => o.value === sel.value) + Math.sign(e.deltaY);
     if (!e.deltaY || i < 0 || i >= opts.length) return;
     if (k === 'model') setModel(opts[i].value); else sel.value = opts[i].value;
@@ -455,7 +463,7 @@ let ddSel = null;
 const ddClose = () => { dd.hidden = true; ddSel = null; };
 function ddOpen(sel) {
   ddSel = sel;
-  dd.replaceChildren(...[...sel.options].map(o => {
+  dd.replaceChildren(...[...sel.options].filter(o => !o.hidden).map(o => {
     const d = document.createElement('div');
     d.textContent = o.textContent;
     if (sel.id === 'provider') d.dataset.provider = o.value;

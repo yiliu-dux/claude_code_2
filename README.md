@@ -35,6 +35,8 @@ Differences for Codex:
 - "Always allow" on a permission card lasts for the Codex session only; on Claude it saves the CLI's suggested rule.
 - Subagents show in the status line, and spawning one adds an Agent block.
 
+**Hide models** in VS Code Settings under Claude Lite > General > Hidden Models, or add `"claudeLite.hiddenModels": ["Opus 5.5", "haiku"]` to `settings.json`. Each entry must match a full display name or CLI value exactly, including case. The dropdown and scroll wheel skip matches in both providers immediately. Defaults stay unchanged, and a chat using a hidden model keeps showing its name until you switch models.
+
 **Effort levels** in the dropdown are the ones the CLI lists for the selected model.
 
 **Titles**: chats are named by `claudeLite.titleModel` (Claude, default `haiku`) or `claudeLite.codexTitleModel` (Codex, default `gpt-5.6-luna`).

@@ -35,7 +35,8 @@
           "claudeLite.defaultPermissionMode": { "type": "string", "enum": ["auto", "plan"], "default": "auto", "description": "Permission mode new chats start in. Codex chats show these as auto_review and read-only. Tools that need approval ask in the chat (Allow / Always allow / Deny).", "order": 4 },
           "claudeLite.extraPrompt": { "type": "string", "editPresentation": "multilineText", "default": "", "description": "Extra instructions appended to the system prompt (--append-system-prompt) of every chat. Blank = nothing added. Takes effect when a chat's process next starts; not used by /btw.", "order": 5 },
           "claudeLite.autowork": { "type": "boolean", "default": true, "description": "Autowork (also the Autowork button in every chat): the agent is told to end its message with a marker when the context is getting large and work is left; the chat then compacts and tells it to continue. Needs access to read a small usage file (it may ask for permission).", "order": 6 },
-          "claudeLite.autoworkMaxRounds": { "type": "number", "default": 10, "minimum": 1, "description": "Autowork: most compact + continue rounds without a message from you.", "order": 7 }
+          "claudeLite.autoworkMaxRounds": { "type": "number", "default": 10, "minimum": 1, "description": "Autowork: most compact + continue rounds without a message from you.", "order": 7 },
+          "claudeLite.hiddenModels": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Hide models from the Claude and Codex dropdowns by exact, case-sensitive display name or CLI value. Hiding a model keeps it selected in chats already using it.", "order": 8 }
         }
       },
       {

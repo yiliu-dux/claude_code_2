@@ -357,7 +357,8 @@ const num = n => Math.round(n).toLocaleString('en-US');
 const modelFetches = {}; // provider -> pending fetch
 
 function postModels(target) {
-  for (const s of target ? [target] : ChatSession.sessions.values()) s.post({ type: 'models', provider: s.chat.provider, ...s.B.models });
+  const hiddenModels = cfg().get('hiddenModels', []);
+  for (const s of target ? [target] : ChatSession.sessions.values()) s.post({ type: 'models', provider: s.chat.provider, hiddenModels, ...s.B.models });
 }
 
 // Fix up chats whose model was set before the current list was known (e.g. "Opus 5.5" -> "opus").
@@ -1455,6 +1456,7 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
     const changed = keys => keys.some(k => e.affectsConfiguration(`claudeLite.${k}`));
+    if (changed(['hiddenModels'])) postModels();
     if (changed(['defaultModel', 'defaultEffort', 'defaultThinking', 'defaultPermissionMode'])) warnDefaults('claude');
     if (changed(['codexDefaultModel', 'codexDefaultEffort'])) warnDefaults('codex');
     if (changed(['autowork', 'autoworkNudgeTokens', 'codexAutoworkNudgeTokens', 'autoCompactTokens', 'codexAutoCompactTokens'])) for (const s of ChatSession.sessions.values()) { s.syncAutowork(); s.postContext(); }
