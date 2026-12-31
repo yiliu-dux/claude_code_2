@@ -22,7 +22,15 @@ function syncScroll() {
   jumpBottom.hidden = stick;
 }
 scroller.addEventListener('scroll', syncScroll);
-jumpBottom.onclick = () => { toBottom(); input.focus({ preventScroll: true }); };
+jumpBottom.onclick = () => {
+  // Rebuild the scroll box on explicit jumps. Chromium can otherwise keep an
+  // outdated wheel-scroll limit even after scrollTop reaches the real bottom.
+  scroller.hidden = true;
+  void scroller.offsetHeight; // Force layout while hidden.
+  scroller.hidden = false;
+  toBottom();
+  input.focus({ preventScroll: true });
+};
 // Keep the start of a manually expanded tool result in view when the log grows.
 log.addEventListener('click', e => {
   if (e.target.closest('details:not([open]) > summary') && !e.target.closest('a, button')) stick = false;

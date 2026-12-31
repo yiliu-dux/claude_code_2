@@ -57,7 +57,14 @@ select { box-sizing: border-box; height: 22px; padding: 0 4px; font-family: inhe
 /* the scroller fills the whole page and the bars float over it (padding = measured bar heights, set in webview.js), so nothing - not even the timestamps in the side margin - is clipped at the bars' edges */
 #scroller { outline: none; position: absolute; inset: 0; padding-top: var(--top-h, 40px); padding-bottom: var(--bot-h, 160px); box-sizing: border-box; overflow-y: auto; scrollbar-gutter: stable both-edges; /* equal gutter left and right, so the log centers on the full width like the bars */ }
 #log { box-sizing: border-box; max-width: var(--log-col); margin: 0 auto; padding: 8px 12px 16px; }
-#jumpBottom { position: absolute; bottom: var(--bot-h, 160px); left: 50%; transform: translateX(-50%); z-index: 1; box-shadow: 0 2px 8px var(--vscode-widget-shadow); }
+#jumpBottom {
+  position: absolute; bottom: var(--bot-h, 160px); left: 50%; transform: translateX(-50%); z-index: 1;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow);
+  /* Match Send, including the solid surface behind translucent hover colors. */
+  --fill: var(--vscode-editorWidget-background);
+  background: linear-gradient(var(--fill), var(--fill)) rgb(from var(--vscode-input-background) r g b / 1);
+}
+#jumpBottom:hover { --fill: var(--vscode-button-secondaryHoverBackground); }
 /* spacing close to VS Code's markdown preview */
 .msg { position: relative; margin: 10px 0; line-height: 1.7; overflow-wrap: anywhere; }
 /* elapsed-time label, inline at the start of the message (own line when the message does not start with a paragraph) */
