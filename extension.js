@@ -1527,6 +1527,49 @@ function webviewHtml(webview) {
 // a "**Method**" line renders as one paragraph. The agent writes such lists (numbering continues across headings). This markdown-it plugin (contributed in
 // package.json, applied by VS Code to markdown.api.render and to the built-in preview) lets any "N. text" line end a paragraph.
 function extendMarkdownIt(md) {
+  // Claim LaTeX delimiters before Markdown unescapes them. Check the built-in
+  // math renderer at parse time because plugins can load in either order.
+  md.inline.ruler.before('escape', 'latexDelimiters', (state, silent) => {
+    const { src, pos, posMax } = state;
+    if (src[pos] !== '\\') return false;
+    const display = src[pos + 1] === '[';
+    if (!display && src[pos + 1] !== '(') return false;
+    const type = display ? 'math_inline_block' : 'math_inline';
+    if (!md.renderer.rules[type]) return false;
+    const close = display ? ']' : ')';
+    for (let i = pos + 2; i + 1 < posMax; i++) {
+      if (src[i] !== '\\') continue;
+      if (src[++i] !== close) continue;
+      const content = src.slice(pos + 2, i - 1).trim();
+      if (!content) return false;
+      if (!silent) state.push(type, 'math', 0).content = content;
+      state.pos = i + 1;
+      return true;
+    }
+    return false;
+  });
+
+  // Standalone displays can contain Markdown block markers such as "+ term".
+  md.block.ruler.before('paragraph', 'latexDisplay', (state, start, end, silent) => {
+    if (!md.renderer.rules.math_block || state.sCount[start] - state.blkIndent >= 4) return false;
+    const line = n => state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]).trimEnd();
+    if (line(start) !== '\\[') return false;
+    for (let n = start + 1; n < end; n++) {
+      if (state.sCount[n] < state.blkIndent && !state.isEmpty(n)) break;
+      if (line(n) !== '\\]') continue;
+      const content = state.getLines(start + 1, n, state.blkIndent, false).trim();
+      if (!content) return false;
+      if (!silent) {
+        const token = state.push('math_block', 'math', 0);
+        token.content = content;
+        token.map = [start, n + 1];
+        state.line = n + 1;
+      }
+      return true;
+    }
+    return false;
+  }, { alt: ['paragraph'] });
+
   md.block.ruler.before('list', 'orderedListInterrupt', (state, startLine, endLine, silent) => {
     if (!silent || state.parentType !== 'paragraph' || state.sCount[startLine] - state.blkIndent > 3) return false;
     const pos = state.bMarks[startLine] + state.tShift[startLine];
