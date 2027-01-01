@@ -52,7 +52,13 @@ function loadChat(id, dir = chatsDir()) {
 function listChats(dir = chatsDir()) {
   return fs.readdirSync(dir)
     .filter(f => f.endsWith('.json'))
-    .map(f => { try { return loadChat(f.slice(0, -5), dir); } catch { return null; } })
+    .map(f => {
+      const id = f.slice(0, -5);
+      try {
+        const chat = loadChat(id, dir);
+        return chat?.id === id ? chat : null;
+      } catch { return null; }
+    })
     .filter(Boolean)
     .sort((a, b) => b.updated - a.updated);
 }
@@ -1404,10 +1410,11 @@ function moveChat(id, from, to) {
   }
 }
 
-// Chat picker with per-row archive/delete buttons and a title-bar toggle for the archive.
+// Chat picker with per-row actions and title-bar buttons for archive view and bulk deletion.
 function pickChat() {
   const icon = (id, tooltip) => ({ iconPath: new vscode.ThemeIcon(id), tooltip });
   const B = { archive: icon('archive', 'Archive'), unarchive: icon('reply', 'Unarchive'), del: icon('trash', 'Delete permanently') };
+  const deleteOlder = icon('history', 'Delete chats older than...');
   const qp = vscode.window.createQuickPick();
   qp.matchOnDescription = qp.matchOnDetail = true;
   let archived = false, confirming = false;
@@ -1415,7 +1422,7 @@ function pickChat() {
     const dir = archived ? archiveDir() : chatsDir();
     qp.title = archived ? 'Archived chats' : 'Chats';
     qp.placeholder = archived ? 'Select to unarchive and open' : 'Open a saved chat';
-    qp.buttons = [archived ? icon('list-flat', 'Show active chats') : icon('archive', 'Show archived chats')];
+    qp.buttons = [archived ? icon('list-flat', 'Show active chats') : icon('archive', 'Show archived chats'), deleteOlder];
     qp.items = listChats(dir).map(c => ({
       label: c.title,
       description: `${new Date(c.updated).toLocaleString()} | ${path.basename(c.cwd)}`,
@@ -1426,25 +1433,73 @@ function pickChat() {
   };
   // An open tab would re-save the chat, so close it before moving/deleting.
   const closeTab = id => ChatSession.sessions.get(id)?.panel.dispose();
-  qp.onDidTriggerButton(() => { archived = !archived; refresh(); });
+  const deleteChat = (id, dir) => {
+    closeTab(id);
+    for (const ext of ['md', 'json']) fs.rmSync(path.join(dir, `${id}.${ext}`), { force: true });
+  };
+  const withPrompt = async action => {
+    confirming = true; // Keep the picker alive when a prompt takes focus.
+    try {
+      await action();
+    } catch (error) {
+      vscode.window.showErrorMessage(`Could not delete chats: ${error.message}`);
+    } finally {
+      confirming = false;
+      refresh();
+      qp.show();
+    }
+  };
+  qp.onDidTriggerButton(async button => {
+    if (confirming) return;
+    if (button !== deleteOlder) {
+      archived = !archived;
+      refresh();
+      return;
+    }
+    const dir = archived ? archiveDir() : chatsDir();
+    const scope = archived ? 'archived' : 'active';
+    await withPrompt(async () => {
+      const validDays = value => /^\d+$/.test(value.trim()) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+      const value = await vscode.window.showInputBox({
+        title: `Delete ${scope} chats older than...`,
+        prompt: 'Enter the number of days since the chat was last updated',
+        validateInput: input => validDays(input) ? undefined : 'Enter a positive whole number of days.',
+      });
+      if (value === undefined || !validDays(value)) return;
+      const days = Number(value);
+      const age = `${days} ${days === 1 ? 'day' : 'days'}`;
+      const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+      const older = chat => Number.isFinite(chat.updated) && chat.updated < cutoff;
+      const ids = new Set(listChats(dir).filter(older).map(chat => chat.id));
+      if (!ids.size) {
+        vscode.window.showInformationMessage(`No ${scope} chats were last updated more than ${age} ago.`);
+        return;
+      }
+      const label = ids.size === 1 ? 'chat' : 'chats';
+      const ok = await vscode.window.showWarningMessage(
+        `Permanently delete ${ids.size} ${scope} ${label} last updated more than ${age} ago?`, { modal: true }, 'Delete');
+      if (ok !== 'Delete') return;
+      for (const chat of listChats(dir)) {
+        if (ids.has(chat.id) && older(chat)) deleteChat(chat.id, dir);
+      }
+    });
+  });
   qp.onDidTriggerItemButton(async ({ item, button }) => {
+    if (confirming) return;
     const dir = archived ? archiveDir() : chatsDir();
     if (button === B.del) {
-      confirming = true; // the modal steals focus and can hide the picker; keep it alive and re-show it below
-      const ok = await vscode.window.showWarningMessage(`Delete "${item.label}"? This cannot be undone.`, { modal: true }, 'Delete');
-      confirming = false;
-      if (ok) {
-        closeTab(item.id);
-        for (const ext of ['json', 'md']) fs.rmSync(path.join(dir, `${item.id}.${ext}`), { force: true });
-      }
-      qp.show();
+      await withPrompt(async () => {
+        const ok = await vscode.window.showWarningMessage(`Delete "${item.label}"? This cannot be undone.`, { modal: true }, 'Delete');
+        if (ok === 'Delete') deleteChat(item.id, dir);
+      });
     } else {
       closeTab(item.id);
       archived ? moveChat(item.id, archiveDir(), chatsDir()) : moveChat(item.id, chatsDir(), archiveDir());
+      refresh();
     }
-    refresh();
   });
   qp.onDidAccept(() => {
+    if (confirming) return;
     const pick = qp.selectedItems[0];
     if (!pick) return;
     if (archived) moveChat(pick.id, archiveDir(), chatsDir());
