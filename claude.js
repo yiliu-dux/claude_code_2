@@ -146,18 +146,21 @@ class ClaudeBackend {
 
   // kind 'title': no tools, no MCP servers, no settings/CLAUDE.md, no Claude Code system prompt (it can only return text).
   // kind 'btw': a throwaway, tool-less fork of the session. Resolves to the reply text or throws.
-  static oneShot(chat, prompt, kind) {
+  static oneShot(chat, prompt, kind, titleModel) {
     const args = kind === 'title'
       ? ['-p', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--system-prompt', 'You write short chat titles. Your whole reply is used verbatim as the title, so never add explanations.', '--output-format', 'json']
       : ['-p', ...resumeArgs(chat, true), '--no-session-persistence', '--tools', '', '--output-format', 'json'];
-    const p = spawnClaude(kind === 'title' ? { ...chat, settings: { model: ClaudeBackend.quickModel } } : chat, args); // no effort/perms/thinking for a title
+    const p = spawnClaude(kind === 'title' ? { ...chat, settings: { model: titleModel } } : chat, args); // no effort/perms/thinking for a title
     return new Promise((resolve, reject) => {
       let out = '', err = '';
       p.stdout.on('data', d => { out += d; });
       p.stderr.on('data', d => { err = (err + d).slice(-2000); });
       p.on('error', e => { err = e.message; });
-      p.on('close', () => {
-        try { resolve(JSON.parse(out).result); } catch { reject(new Error((err || out).trim() || '(no output)')); }
+      p.on('close', code => {
+        let data;
+        try { data = JSON.parse(out); } catch { return reject(new Error((err || out).trim() || '(no output)')); }
+        if (data.is_error || code !== 0) return reject(new Error(data.result || data.errors?.join?.(' ') || err.trim() || `Claude exited (code ${code})`));
+        resolve(data.result);
       });
       p.stdin.end(prompt);
     });

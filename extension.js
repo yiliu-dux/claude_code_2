@@ -704,7 +704,9 @@ class ChatSession {
       case 'fork': this.fork(m.idx); break;
       case 'setting': this.applySetting(m.key, m.value); break;
       case 'customModel': {
-        const v = await vscode.window.showInputBox({ prompt: 'Model alias or full ID', value: this.chat.settings.model || '', placeHolder: this.chat.provider === 'claude' ? 'e.g. claude-opus-5-5 or opus[1m]' : 'e.g. gpt-5.6-luna' });
+        const model = this.chat.settings.model;
+        const info = normalizeModel(this.B.models, model).info;
+        const v = await vscode.window.showInputBox({ prompt: 'Model display name, alias or full ID', value: model && info?.value === model ? info.displayName || model : model || '', placeHolder: this.chat.provider === 'claude' ? 'e.g. Haiku 5.5' : 'e.g. GPT-6.1 Terra' });
         if (v === undefined) break;
         const m = normalizeModel(this.B.models, v);
         this.post({ type: 'setting', key: 'model', value: m.value });
@@ -898,13 +900,8 @@ class ChatSession {
     this.setTitle(text);
   }
 
-  // After the first turn: ask a cheap, tool-less one-shot call for a short title (like /btw, not part of the session).
-  // Failures are silent: the truncated first message stays. Skipped for forks and renamed chats (titleSet) and for
-  // chats that already have several user messages (saved before this existed).
-  // Two stages (c.named 0 -> 1 -> 2): stage 1 when the first message is sent (user text only), stage 2 when the first
-  // turn has ended: the naming agent sees the current title and the final reply and answers with a title (the same one or a better one).
-  // The reply is applied as is (no length limit, no rejection) so a refusal shows up in the tab title / tooltip.
-  autoName(stage) {
+  // Name from the first message, then refine with the first reply. A newer stage supersedes earlier results.
+  async autoName(stage) {
     const c = this.chat, users = c.messages.filter(m => m.role === 'user');
     if (c.titleSet || users.length !== 1 || (c.named || 0) >= stage) return;
     const lastReply = [...c.messages].reverse().find(m => m.role === 'assistant');
@@ -913,11 +910,30 @@ class ChatSession {
     const ask = stage === 1
       ? `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Do not answer or act on it. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n</conversation>`
       : `Write a title for the conversation below (at most 60 characters, no quotes, no punctuation at the end). Its current title is "${c.title}": repeat it unchanged if it still fits, otherwise write a better one. Do not answer or act on the conversation. Reply with only the title.\n<conversation>\nUser: ${users[0].md.slice(0, 1000)}\n\nAssistant (final reply): ${(lastReply.md || '').slice(0, 1500)}\n</conversation>`;
-    this.B.oneShot(c, ask, 'title').then(r => String(r).trim().replace(/^["'`]+|["'`.]+$/g, ''), () => '').then(title => {
-      if (!title || c.titleSet || this.disposed) return; // on failure the truncated first message stays
-      if (stage === 1 && c.named > 1) return; // stage 2 already started: it decides
-      this.setTitle(title);
-    });
+    const current = () => !this.disposed && !c.titleSet && c.named === stage;
+    const B = this.B, configured = B.quickModel;
+    let label = configured || 'Default model';
+    try {
+      if (configured && B.models.state === 'loading') await fetchModels(B.id);
+      if (!current()) return;
+      const { value, info } = normalizeModel(B.models, configured);
+      label = info?.displayName || label;
+      // Use the resolved Claude ID for a display name, preserving explicit aliases and custom IDs.
+      const model = value && info?.resolvedModel && configured.toLowerCase() === info.displayName?.toLowerCase()
+        ? info.resolvedModel : value;
+      const reply = await B.oneShot(c, ask, 'title', model);
+      const title = String(reply ?? '').trim().replace(/^["'`]+|["'`.]+$/g, '').trim();
+      if (!title) throw new Error('The model returned an empty title.');
+      if (current()) this.setTitle(title);
+    } catch (e) {
+      if (!current()) return;
+      const detail = String(e.message || e).replace(/\s+/g, ' ').trim();
+      const md = `> **Error:** Could not name chat (${label}): ${detail}`;
+      if (this.titleError === md) return;
+      this.titleError = md;
+      this.push({ role: 'info', md });
+      saveChat(c);
+    }
   }
 
   // Side question: a throwaway, tool-less fork of the session. Never touches the main conversation.
@@ -1358,7 +1374,7 @@ class ChatSession {
 
   postContext() {
     const c = this.chat.context;
-    if (c) this.post({ type: 'ctx', ...c, limit: this.B.compactAt(c.window) });
+    if (c) this.post({ type: 'ctx', ...c, model: this.modelName(c.model), limit: this.B.compactAt(c.window) });
     this.writeAwUsage();
     this.awCheck();
     this.updateStatusBar();
@@ -1403,7 +1419,7 @@ function pickChat() {
     qp.items = listChats(dir).map(c => ({
       label: c.title,
       description: `${new Date(c.updated).toLocaleString()} | ${path.basename(c.cwd)}`,
-      detail: `${c.messages.length} messages | ${c.settings.model || 'default model'}`,
+      detail: `${c.messages.length} messages | ${normalizeModel(providerOf(c).models, c.settings.model).info?.displayName || c.settings.model || 'default model'}`,
       id: c.id,
       buttons: archived ? [B.unarchive, B.del] : [B.archive, B.del],
     }));

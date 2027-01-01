@@ -334,7 +334,7 @@ function buildModels({ state, list, error, hiddenModels }) {
   if (state !== 'ok') sel.add(new Option(state === 'loading' ? 'Loading models...' : 'Model list unavailable', ''));
   for (const m of list) {
     const o = modelOption(m.displayName || m.value, m.value);
-    o.title = [m.description, m.resolvedModel].filter(Boolean).join(' - ');
+    o.title = m.description || '';
     sel.add(o);
   }
   sel.add(new Option('Custom...', '__custom'));
@@ -343,8 +343,8 @@ function buildModels({ state, list, error, hiddenModels }) {
 function setModel(v) {
   const sel = $('model');
   if (![...sel.options].some(o => o.value === v)) {
-    const base = v.replace(/\[1m\]$/i, ''), pinned = models?.find(m => m.resolvedModel === base);
-    const label = pinned ? pinned.displayName + ' (pinned ' + v + ')' : v + ' (custom)';
+    const base = v.replace(/\[1m\]$/i, ''), pinned = models?.find(m => m.value !== 'default' && (m.resolvedModel === base || m.value === base));
+    const label = pinned ? pinned.displayName + v.slice(base.length) + (pinned.resolvedModel === base ? ' (pinned)' : '') : v + ' (custom)';
     sel.insertBefore(modelOption(label, v), sel.querySelector('[value="__custom"]'));
   }
   sel.value = curModel = v;

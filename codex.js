@@ -141,20 +141,21 @@ class CodexBackend {
 
   // One throwaway thread (ephemeral: never listed in Codex's history). kind 'btw' forks the chat's conversation, 'title' starts empty.
   // Resolves to the final agent message or throws.
-  static oneShot(chat, prompt, kind) {
+  static oneShot(chat, prompt, kind, titleModel) {
     const ro = { approvalPolicy: 'never', sandbox: 'read-only' };
     return Rpc.once(chat.cwd, async rpc => {
       const { thread } = kind === 'btw'
         ? await rpc.request('thread/fork', { threadId: chat.sessionId || chat.forkFrom, lastTurnId: chat.sessionId ? null : chat.resumeAt || null, cwd: cwdOf(chat), ephemeral: true, excludeTurns: true, ...ro })
-        : await rpc.request('thread/start', { cwd: cwdOf(chat), ephemeral: true, model: (kind === 'title' && CodexBackend.quickModel) || null, ...ro });
+        : await rpc.request('thread/start', { cwd: cwdOf(chat), ephemeral: true, model: titleModel || null, ...ro });
       return new Promise((resolve, reject) => {
-        let reply = '';
+        let reply = '', lastError;
         const timer = setTimeout(() => reject(new Error('timed out after 180s')), 180_000);
         const end = (err, res) => { clearTimeout(timer); err ? reject(err) : resolve(res); };
         rpc.h.onClose = (code, tail, startError) => end(new Error(startError || `codex exited (code ${code}) ${tail.trim()}`.trim()));
         rpc.h.onNote = (method, p) => {
           if (method === 'item/completed' && p.item?.type === 'agentMessage') reply = p.item.text;
-          else if (method === 'turn/completed') p.turn.status === 'completed' ? end(null, reply) : end(new Error(p.turn.error?.message || p.turn.status));
+          else if (method === 'error') lastError = p.error?.message;
+          else if (method === 'turn/completed') p.turn.status === 'completed' ? end(null, reply) : end(new Error(p.turn.error?.message || lastError || p.turn.status));
         };
         rpc.request('turn/start', { threadId: thread.id, input: text(prompt), approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }).catch(end);
       });
@@ -334,7 +335,7 @@ class CodexBackend {
         const task = String(item.prompt || 'subagent').split('\n')[0].slice(0, 60);
         if (!done) { s.toolStart({ id, name: 'Agent', input: { description: task, prompt: item.prompt } }); break; }
         for (const t of item.receiverThreadIds || []) this.agents.set(t, task);
-        s.toolDone(id, `Subagent started${item.model ? ` (${item.model})` : ''}`, item.status !== 'completed');
+        s.toolDone(id, `Subagent started${item.model ? ` (${s.modelName(item.model)})` : ''}`, item.status !== 'completed');
         break;
       }
       case 'subAgentActivity': { // how newer models report spawning (kind 'started'; 'completed' needs no block)
@@ -342,7 +343,7 @@ class CodexBackend {
         const task = String(item.agentPath || '').split('/').pop() || 'subagent';
         this.agents.set(item.agentThreadId, task);
         if (!done) s.toolStart({ id, name: 'Agent', input: { description: task } });
-        else s.toolDone(id, `Subagent started${item.model ? ` (${item.model})` : ''}`, false);
+        else s.toolDone(id, `Subagent started${item.model ? ` (${s.modelName(item.model)})` : ''}`, false);
         break;
       }
       case 'mcpToolCall':
