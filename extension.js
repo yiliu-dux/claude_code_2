@@ -1638,7 +1638,8 @@ function extendMarkdownIt(md) {
   });
 
   // Standalone displays can contain Markdown block markers such as "+ term".
-  md.block.ruler.before('paragraph', 'latexDisplay', (state, start, end, silent) => {
+  // Must run before 'lheading', which would take a line with only "=" or "-" as a heading underline.
+  md.block.ruler.before('lheading', 'latexDisplay',(state, start, end, silent) => {
     if (!md.renderer.rules.math_block || state.sCount[start] - state.blkIndent >= 4) return false;
     const line = n => state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]).trimEnd();
     if (line(start) !== '\\[') return false;
