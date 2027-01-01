@@ -217,13 +217,13 @@ async function render(md, role) {
   } catch { return `<pre>${esc(md)}</pre>`; }
 }
 
-// ---------- clickable file paths in rendered output ----------
+// ---------- clickable file and directory paths in rendered output ----------
 
 // A path (Windows, UNC, POSIX, ~/, ./ or relative) followed by an optional :line[:col] or #L<line>[C<col>].
 const PATH = String.raw`(?:[A-Za-z]:[\\/]|\\\\|~?/|\.{1,2}[\\/])?(?:[\w.@+-]+[\\/])*[\w.@+-]*[\w@+-]`;
 const LOC = String.raw`(?::(\d+)(?::(\d+))?|#L(\d+)(?:C(\d+))?)?`;
-const PATH_RE = new RegExp(String.raw`(?<![\w/\\.~:-])(${PATH})${LOC}`, 'g');
-const HREF_RE = new RegExp(`^(${PATH})${LOC}$`);
+const PATH_RE = new RegExp(String.raw`(?<![\w/\\.~:-])(${PATH}[\\/]?)${LOC}`, 'g');
+const HREF_RE = new RegExp(String.raw`^(${PATH}[\\/]?)${LOC}$`);
 
 let wslCache, wslPending;
 // { root: '\\wsl.localhost\<distro>\', home: '/home/<user>' }, or null. Resolved once, asynchronously (never blocks the
@@ -239,7 +239,7 @@ function wslReady() {
   });
 }
 
-// Maps a path as the agent wrote it to an existing file this extension host can open, else null.
+// Maps a path as the agent wrote it to an existing file or directory on this host, else null.
 // Covers Windows, Git Bash (/c/...), WSL (/mnt/c/..., /home/... via \\wsl.localhost) and Windows paths seen from Linux.
 function hostPath(p, cwd) {
   if (process.platform !== 'win32') {
@@ -256,7 +256,10 @@ function hostPath(p, cwd) {
     } else if (p.startsWith('~')) p = os.homedir() + p.slice(1);
   }
   const abs = path.resolve(cwd, p);
-  try { return fs.statSync(abs, { throwIfNoEntry: false })?.isFile() ? abs : null; }
+  try {
+    const stat = fs.statSync(abs, { throwIfNoEntry: false });
+    return stat?.isFile() || stat?.isDirectory() ? abs : null;
+  }
   catch { return null; } // EACCES (e.g. WindowsApps\py.exe alias), EINVAL, ENAMETOOLONG...: not a link, and must not abort the chat's init
 }
 
@@ -717,9 +720,21 @@ class ChatSession {
         break;
       }
       case 'open': {
-        const pos = new vscode.Position(Math.max(0, m.line - 1), Math.max(0, m.col - 1));
-        vscode.commands.executeCommand('vscode.open', vscode.Uri.file(m.file), { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(pos, pos) })
-          .then(undefined, e => this.note(`Error: could not open ${m.file}: ${e.message}`));
+        try {
+          const uri = vscode.Uri.file(m.file);
+          if ((await fs.promises.stat(m.file)).isDirectory()) {
+            if (vscode.workspace.getWorkspaceFolder(uri)) {
+              await vscode.commands.executeCommand('revealInExplorer', uri);
+            } else {
+              const open = 'Open in New Window';
+              const choice = await vscode.window.showInformationMessage(`Folder outside this workspace: ${m.file}`, open);
+              if (choice === open) await vscode.commands.executeCommand('vscode.openFolder', uri, true);
+            }
+          } else {
+            const pos = new vscode.Position(Math.max(0, m.line - 1), Math.max(0, m.col - 1));
+            await vscode.commands.executeCommand('vscode.open', uri, { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(pos, pos) });
+          }
+        } catch (e) { this.note(`Error: could not open ${m.file}: ${e.message}`); }
         break;
       }
     }

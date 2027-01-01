@@ -143,7 +143,7 @@ function upsert(m) {
     el.append(bar);
   }
 }
-// File links (data-file is set by the host only for paths that exist) open in an editor beside the chat.
+// The host opens files beside the chat and reveals folders in Explorer.
 log.addEventListener('click', e => {
   const a = e.target.closest('a[data-file]');
   if (!a) return;
